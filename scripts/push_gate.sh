@@ -161,8 +161,7 @@ else
   echo "  ── 四道关全过，可以推 ──"
 fi
 
-# 2026-09-29 维护者裁决：Tests workflow 保持 disabled_manually，不恢复 active。
-# 第五道关保留远端状态核验，但按当前交付策略要求它保持禁用。
+# 2026-11-30 维护方案：恢复 Tests workflow，远端必须为 active。
 # 全量本地测试、静态、编译、完整词表扫描及生产实机验收仍是硬闸。
 # 查询失败继续按失败处理，不把未知状态冒充已核对。
 WF_STATE=$("$PY" - <<'EOF'
@@ -193,12 +192,14 @@ for attempt in range(3):
             time.sleep(5)  # GitHub API 间歇抖动不该作废跑满 6 分钟的前四关
 EOF
 )
+# >>> workflow-verdict
 echo "$WF_STATE" > "$GATE_TMP/workflow.log"
 wf_exit=0
-[[ "$WF_STATE" == "disabled_manually" ]] || wf_exit=1
+[[ "$WF_STATE" == "active" ]] || wf_exit=1
 "$PY" scripts/gate_receipt.py record "$TOP" "$GATE_TMP" --name workflow --exit-code "$wf_exit" \
   || fail "第五道关状态或执行回执未过"
-if [[ "${WF_STATE}" != "disabled_manually" ]]; then
-  fail "第五道关未过：Tests workflow 当前状态=${WF_STATE}（维护者要求保持 disabled_manually）；请核对远端状态与维护裁决。"
+if [[ "${WF_STATE}" != "active" ]]; then
+  fail "第五道关未过：Tests workflow 当前状态=${WF_STATE}（本次维护要求 active）；请核对远端状态。"
 fi
-echo "  ✅ 第五道关：Tests workflow disabled_manually（维护者裁决；本地与实机门禁仍必过）"
+echo "  ✅ 第五道关：Tests workflow active（本地与实机门禁仍必过）"
+# <<< workflow-verdict

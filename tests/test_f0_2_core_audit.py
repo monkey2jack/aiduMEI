@@ -57,7 +57,8 @@ def test_workspace_obeys_floor_limit_verdict_and_logs(monkeypatch):
 
     client2, logs2 = _search_client(
         monkeypatch,
-        [{"id": f"w{i}", "memory": "热记忆", "score": 0.9 - i * 0.001}
+        # Distinct facts keep this focused on the cap, not duplicate folding.
+        [{"id": f"w{i}", "memory": f"热记忆{i}", "score": 0.9 - i * 0.001}
          for i in range(8)],
         [],
     )

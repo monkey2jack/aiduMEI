@@ -22,7 +22,7 @@ test("package declares a native Pi extension with no runtime dependencies", asyn
   assert.equal(manifest.engines.node, ">=22.19.0");
 });
 
-test("install, check and uninstall stay inside temporary Pi and state homes", async () => {
+for (const piVersion of ["1.6.0", "1.7.0"]) test(`install, check and uninstall stay isolated with Pi ${piVersion}`, async () => {
   const root = path.join(os.tmpdir(), `aidumei-pi-manage-${process.pid}-${Date.now()}`);
   await mkdir(root, { recursive: true });
   const piHome = path.join(root, "pi-home");
@@ -31,7 +31,7 @@ test("install, check and uninstall stay inside temporary Pi and state homes", as
   const piBin = path.join(root, process.platform === "win32" ? "pi-bin.cmd" : "pi-bin");
   const tokenFile = path.join(root, "token");
   await mkdir(workdir, { recursive: true });
-  await writeFile(piBin, process.platform === "win32" ? "@echo off\r\necho 1.6.0\r\n" : "#!/bin/sh\necho 1.6.0\n");
+  await writeFile(piBin, process.platform === "win32" ? `@echo off\r\necho ${piVersion}\r\n` : `#!/bin/sh\necho ${piVersion}\n`);
   if (process.platform !== "win32") await chmod(piBin, 0o700);
   await writeFile(tokenFile, "test-token", { mode: 0o600 });
   const server = createServer((_req, res) => {
@@ -54,7 +54,7 @@ test("install, check and uninstall stay inside temporary Pi and state homes", as
     const checked = await run(process.execPath, [manage, "check", ...common], { env });
     const checkReport = JSON.parse(checked.stdout);
     assert.equal(checkReport.ok, true);
-    assert.equal(checkReport.piVersion, "1.6.0");
+    assert.equal(checkReport.piVersion, piVersion);
     const removed = await run(process.execPath, [manage, "uninstall", ...common, "--yes"], { env });
     const uninstallReport = JSON.parse(removed.stdout);
     assert.equal(uninstallReport.ok, true);

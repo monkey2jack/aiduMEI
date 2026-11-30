@@ -44,7 +44,8 @@ def main() -> int:
 
     from fastapi.testclient import TestClient
 
-    client = TestClient(api_server.app)
+    client = TestClient(api_server.app, client=("127.0.0.1", 50000),
+                        base_url="http://127.0.0.1")
 
     # 1. /reflect POST（JSON body 路径，验证必-1 修复）
     r = client.post("/reflect", json={"user_id": "default", "top_k": 5, "save": False})

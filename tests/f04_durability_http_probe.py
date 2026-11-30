@@ -57,7 +57,8 @@ def build_app(root):
     app = FastAPI()
     add.register_add_routes(app)
     crud.register_crud_routes(app)
-    return TestClient(app, raise_server_exceptions=False), memory
+    return TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000),
+                      base_url="http://127.0.0.1"), memory
 
 
 def records():

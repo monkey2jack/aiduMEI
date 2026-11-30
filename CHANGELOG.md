@@ -6,7 +6,7 @@
 
 - **正式适配 pi（第六个一等宿主）**：原生 `index.ts` 覆盖 `before_agent_start` 召回、`agent_settled` 持久写入、会话萃取与摘要再落库；`manage.mjs` 提供 install/check/uninstall。真实 pi 1.6.0 双会话暗号写入与召回通过，最终 provider 请求含 nonce 围栏；17 项 Node 行为测试通过。
 - **迁移边界**：只提供升级与工具，不自动部署到当前 pi、不读取项目 `.env`；工作区白名单、持久 outbox、幂等回执、故障重试、held 留证与重启续传齐备。
-- **verbatim 召回门控**：未经 rerank 评分验证的原文召回行，仅在用户显式询问原文措辞时可用；其余查询剔除并计入 gate dropped。f0.3 体验裁决的落地（CC 嘟嘟体验优先）。
+- **verbatim 召回门控**：未经 rerank 评分验证的原文召回行，仅在用户显式询问原文措辞时可用；其余查询剔除并计入 gate dropped。f0.3 体验裁决的落地（CC 用户体验优先）。
 - **recall_policy 溯源列**：verbatim vault 新增 `recall_policy` 列（含 recall_excluded 原因与 test provenance），召回排除可审计、误伤可回查。
 - **fresh rerank verdict 修复**：重排生效后使用融合相关性分判定 found/not_found，避免旧向量分把低相关噪声误判为 found。
 - **测试语料 4820 → 4822**：新增召回体验、rerank 拒判与融合分 verdict 共 4 用例；README（中英）/CHANGELOG/version.py 计数守卫同步（无宿主套件口径 4810）。

@@ -67,8 +67,15 @@ def test_single_insecure_public_now_requires_the_same_confirmation(monkeypatch):
 
 
 def test_loopback_unaffected(monkeypatch):
-    """回环监听不受组合闸影响（闸只管公网）。"""
-    _call_policy(monkeypatch, host="127.0.0.1")  # 不抛
+    """无代理的直接回环仍能无凭据使用。"""
+    _call_policy(monkeypatch, host="127.0.0.1", trust=False)  # 不抛
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_loopback_proxy_requires_exact_confirmation(monkeypatch, host):
+    with pytest.raises(RuntimeError):
+        _call_policy(monkeypatch, host=host)
+    _call_policy(monkeypatch, host=host, confirm=host)
 
 
 def test_with_credential_unaffected(monkeypatch):

@@ -87,7 +87,9 @@ class Adapter:
         from ducky.mem0_runtime import get_memory
         ensure_core_schema()
         get_memory().embedding_model.embed = hash_embed
-        self.tmp, self.client = tmp, TestClient(app, raise_server_exceptions=False)
+        self.tmp, self.client = tmp, TestClient(app, raise_server_exceptions=False,
+                                              client=("127.0.0.1", 50000),
+                                              base_url="http://127.0.0.1")
 
     def _post(self, path: str, body: dict) -> dict:
         body = {"user_id": USER, "bank_id": BANK, **body}

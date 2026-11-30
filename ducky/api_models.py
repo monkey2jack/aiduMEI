@@ -149,6 +149,7 @@ class SearchRequest(BaseModel):
     # 不传 = 不过滤（所有存量调用方零破坏）。宿主侧键名沿用 origin_context
     # 的口径（session_id / hermes_session_id 皆可，路由处归一）。
     session_id: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+    include_test: bool = False
 
 
 class SearchResponse(BaseModel):

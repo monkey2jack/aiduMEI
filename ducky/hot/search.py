@@ -364,13 +364,15 @@ def _log_search_result(req, results: list, started_at: float) -> None:
 
 
 def _bound_workspace_hits(hits: list, *, before: str, after: str,
-                          limit: int) -> dict | None:
+                          limit: int, user_id: str = "", bank_id: str = "") -> dict | None:
     """Apply Hybrid's time, score and count bounds to a Workspace candidate set."""
     if not hits:
         return None
     _filter_results_by_time(hits, before, after)
     strength = annotate_recall_strength(hits)
     if hits:
+        from ducky.recall_output import fold_recall_candidates
+        hits[:] = fold_recall_candidates(hits, user_id=user_id, bank_id=bank_id)
         del hits[limit:]
     return strength
 
@@ -388,6 +390,8 @@ def _try_workspace_route(req, uid: str, bank_id: str, effective_limit: int,
     # A changed decision policy cannot use old workspace scores.
     from ducky.decision import workspace_hits as decision_workspace_hits
     ws_hits = decision_workspace_hits(ws_hits, uid)
+    from ducky.write_policy import filter_recall_candidates
+    ws_hits = filter_recall_candidates(ws_hits, include_test=req.include_test)
     # v21.2.0 审计整改轮：workspace 是「最近访问/刚写入」的热缓存
     # —— 回声最可能出现的**正是**这里，而这条分支提前 return，
     # 整条绕开了打分出口里的回声抑制。不在这里补一刀，M2 在热路径上
@@ -406,7 +410,7 @@ def _try_workspace_route(req, uid: str, bank_id: str, effective_limit: int,
     # A rejected cache candidate must fall through to Hybrid.
     ws_strength = _bound_workspace_hits(
         ws_hits, before=req.before, after=req.after,
-        limit=effective_limit)
+        limit=effective_limit, user_id=uid, bank_id=bank_id)
     if not ws_hits:
         return None
     boost_salience_for_results(ws_hits, uid, bank_id)
@@ -463,7 +467,7 @@ def _cached_search(req, uid, bank_id, limit, started_at):
         user_id=uid, bank_id=bank_id,
         caller=str(getattr(req, "caller_user_id", "") or ""),
         query=req.query, limit=limit,
-        before=req.before, after=req.after, session_id=_req_session_id(req))
+        before=req.before, after=req.after, session_id=_req_session_id(req), include_test=req.include_test)
     cached = search_cache.get(key, uid)
     if cached is not None:
         _log_search_result(req, cached.get("results") or [], started_at)
@@ -560,12 +564,24 @@ def register_search_routes(app: FastAPI) -> None:
             results = []
             # v20.3.2：模型层已 le=100，这里再 clamp 一次 —— 内部调用方可能绕过 Pydantic。
             try:
-                results = lazy_import_hybrid()(
-                    mem, req.query, uid, effective_limit,
-                    before=req.before, after=req.after,
-                    bank_id=bank_id,
-                    session_id=_req_session_id(req),   # v21.2 M2 回声抑制
-                )
+                hybrid = lazy_import_hybrid()
+                hybrid_kwargs = {
+                    "before": req.before, "after": req.after,
+                    "bank_id": bank_id, "session_id": _req_session_id(req),
+                    "include_test": req.include_test,
+                }
+                # Keep compatibility with older in-process adapters while
+                # passing provenance controls to the current implementation.
+                try:
+                    import inspect
+                    signature = inspect.signature(hybrid)
+                    if "include_test" not in signature.parameters and not any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD
+                            for param in signature.parameters.values()):
+                        hybrid_kwargs.pop("include_test")
+                except (TypeError, ValueError):
+                    hybrid_kwargs.pop("include_test", None)
+                results = hybrid(mem, req.query, uid, effective_limit, **hybrid_kwargs)
                 logger.info("🔍 hybrid 召回: query_len=%d query_fp=%s user_id=%s bank_id=%s → %d 条", len(req.query), _query_fingerprint(req.query), _normalize_user_id(req.user_id), req.bank_id, len(results))
             except Exception as e:
                 recall_path = "mem0_degraded"
@@ -588,6 +604,12 @@ def register_search_routes(app: FastAPI) -> None:
             # quota. Only this request's successful rerank may rescue a result.
             _allow_rr = _fresh_rerank_allowed(recall_path)
             _main_strength = annotate_recall_strength(results, allow_rerank=_allow_rr)
+            # Workspace, older adapters and degraded bare search share the same
+            # output fold. Do this before fusion/precision cuts can spend slots.
+            from ducky.write_policy import filter_recall_candidates
+            from ducky.recall_output import fold_recall_candidates
+            results = filter_recall_candidates(results, include_test=req.include_test)
+            results = fold_recall_candidates(results, user_id=uid, bank_id=bank_id)
 
             # 📼 v19.4.0 明镜工程 Phase 1: Verbatim Vault 原文证据融合
             # 在既有召回结果之上，并行检索原文层并融合返回（主干优先、保留配额、
@@ -621,7 +643,10 @@ def register_search_routes(app: FastAPI) -> None:
             # f0.7+ 原则 3/6/9：每条标出处（推断条目 inferred=true）与层级；
             # 「不带当日流水」「少而准」两个开关默认关（影子期只标不滤）。
             from ducky.write_policy import annotate_and_filter
+            results = fold_recall_candidates(results, user_id=uid, bank_id=bank_id)
             results = annotate_and_filter(results, effective_limit)
+            from ducky.write_policy import filter_recall_candidates
+            results = filter_recall_candidates(results, include_test=req.include_test)
             # Enforce the public output budget even on a degraded backend or
             # an adapter that returned more rows than requested.
             del results[effective_limit:]

@@ -17,8 +17,8 @@
 #    （Sonnet P0 / GPT Luna P1 双证同调）指出本文件只留手动触发是全仓
 #    唯一的元问题：防线都在，但没接进提交链路。经维护者裁决改为：
 #      · pull_request：全量（pytest + 全部辅助 job），对外贡献的强制门禁；
-#      · push → main：精简（pytest job 跳过 —— PR 已把关、维护者直推有
-#        本地 push_gate 把关；辅助 job 照跑），控制 Actions 邮件噪音；
+#      · push → main：全量；直推也必须留下同一提交的服务端测试回执，
+#        本地 push_gate 不能替代仓库内的持续验证；
 #      · workflow_dispatch / workflow_call：保留（手动复跑 + 发布依赖）。
 # 2. `HERMES_SRC: "off"` 显式关掉宿主自动发现：让跳过行为**双向可复现**。
 #    不写这一句，CI 机器上有没有宿主源码就成了一个隐式变量，跳过条数飘忽不定，
@@ -39,9 +39,6 @@ on:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    # push→main 精简集：全量 pytest 在 PR 与手动/复用触发上跑；
-    # 直推 main 由本地 push_gate 把关，这里跳过以控制 Actions 邮件噪音。
-    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -71,7 +68,9 @@ jobs:
           pip install -e .
 
       - name: Pytest
-        run: pytest tests/ -q -rs
+        run: |
+          set -o pipefail
+          pytest tests/ -q -rs --junitxml=test-results.xml 2>&1 | tee pytest-results.log
 
       - name: Mechanical acceptance gate
         run: bash scripts/acceptance_check.sh
@@ -80,7 +79,12 @@ jobs:
         # 跳过不是「差不多绿了」。这一步把跳过条数打出来，让每次运行的跳过面
         # 都留在日志里 —— 哪天某条轴悄悄多吃掉几十条用例，翻日志就能看见。
         if: always()
-        run: pytest tests/ -q -rs 2>&1 | tail -20
+        run: |
+          if [ -f pytest-results.log ]; then
+            tail -20 pytest-results.log
+          else
+            echo "Pytest did not run; inspect the failed prerequisite step."
+          fi
 
   # ── 新用户入门路径冒烟（v20.2.3 · 外审 H-1）──────────────────────────
   # 上面那个 job 装完 requirements 还会补跑 `pip install -e .`，于是按

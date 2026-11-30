@@ -704,6 +704,17 @@ def register_add_routes(app: FastAPI) -> None:
             # f0.8+（外审 R3-05 / R3-08）：会话精华身份只认服务端签名；来源由谁断言由服务端按凭据记下
             from ducky import distill_seal
             distill_seal.settle(md, _seal_src, req.user_id, req.bank_id)
+            # Keep old idempotency wire digests and signed-summary validation
+            # intact; unwrap only after those checks, before every storage path.
+            from ducky.pi_envelope import clean_pi_messages
+            messages_json, _pi_unwrapped = clean_pi_messages(messages_json, md)
+            if _pi_unwrapped and not messages_to_text(messages_json).strip():
+                raise HTTPException(422, {"status": "rejected",
+                                          "reason": "pi_bridge_envelope_only",
+                                          "automatic_replay": False,
+                                          "message": "Not stored: bridge envelope contains no user content."})
+            if _pi_unwrapped:
+                md["pi_envelope_policy"] = "aiduCAT-v1"
             md["role_asserted_by"] = write_policy.caller_assertion()
 
             # Completed summaries must not be extracted a second time or

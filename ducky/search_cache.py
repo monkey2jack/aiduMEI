@@ -42,7 +42,7 @@ def _norm_user(user_id: Any) -> str:
 
 
 def make_key(*, user_id: str, bank_id: str, caller: str, query: str, limit: int,
-             before: str, after: str, session_id: str) -> str:
+             before: str, after: str, session_id: str, include_test: bool = False) -> str:
     h = hashlib.sha256()
     # Bind the key to the epoch when the read started. A concurrent write may
     # finish before this read stores its answer; that old answer must not seed
@@ -51,7 +51,7 @@ def make_key(*, user_id: str, bank_id: str, caller: str, query: str, limit: int,
         epoch = (_global_epoch, _user_epoch.get(_norm_user(user_id), 0))
     h.update(str(epoch).encode("ascii") + b"\x00")
     for part in (_norm_user(user_id), bank_id or "default", caller or "", query, str(limit),
-                 before or "", after or "", session_id or ""):
+                 before or "", after or "", session_id or "", str(include_test)):
         h.update(str(part).encode("utf-8", "replace") + b"\x00")
     return h.hexdigest()
 

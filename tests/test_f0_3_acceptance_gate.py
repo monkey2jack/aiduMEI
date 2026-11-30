@@ -31,7 +31,9 @@ ACCEPT = ROOT / "scripts/acceptance_check.sh"
 
 def test_workflow_probe_authentication_preserves_the_state_and_error_contract(monkeypatch, capsys):
     import io
+    import time
     import urllib.request
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
     source = (ROOT / "scripts/push_gate.sh").read_text()
     block = source.split('WF_STATE=$("$PY" - <<\'EOF\'\n', 1)[1].split('\nEOF', 1)[0]
     for token, state in [("", "disabled_manually"), ("fixture-token", "active")]:
@@ -54,6 +56,32 @@ def test_workflow_probe_authentication_preserves_the_state_and_error_contract(mo
 _SHELLS = [pytest.param("/bin/bash", id="bin-bash")]
 if shutil.which("bash"):
     _SHELLS.append(pytest.param(shutil.which("bash"), id="path-bash"))
+
+
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("state", ["active", "disabled_manually", "missing", "unreachable", "unknown"])
+def test_push_gate_requires_active_workflow_and_records_failures(shell, state, tmp_path):
+    source = (ROOT / "scripts/push_gate.sh").read_text(encoding="utf-8")
+    body = source.split("# >>> workflow-verdict\n", 1)[1].split("# <<< workflow-verdict", 1)[0]
+    recorder = tmp_path / "recorder"
+    recorder.write_text(
+        f'#!{sys.executable}\nimport json, os, sys\n'
+        'from pathlib import Path\n'
+        'Path(os.environ["RECORD_FILE"]).write_text(json.dumps(sys.argv[1:]))\n',
+        encoding="utf-8",
+    )
+    recorder.chmod(0o700)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    record = tmp_path / "record.json"
+    env = {"PATH": os.environ["PATH"], "PY": str(recorder), "TOP": str(ROOT),
+           "GATE_TMP": str(evidence), "WF_STATE": state, "RECORD_FILE": str(record)}
+    result = subprocess.run([shell, "-c", 'set -e\nfail() { echo "$1"; exit 1; }\n' + body],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == (0 if state == "active" else 1), result.stdout + result.stderr
+    args = json.loads(record.read_text())
+    assert args[args.index("--exit-code") + 1] == ("0" if state == "active" else "1")
+    assert (evidence / "workflow.log").read_text() == state + "\n"
 
 
 def _block(name: str) -> str:

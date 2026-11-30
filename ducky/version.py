@@ -891,7 +891,7 @@ FULL_VERSION = "f0.9.1"
 # f0.9（2026-11-19）：维护者授权公开翻牌——正式适配 OpenChamber（第五个一等宿主：OpenCode plugin
 # 召回注入 + sessionEvents service 写入 + 空闲萃取），代码 f0.9.0；大仓 Tag/Release 升至 f0.9，
 # PUBLIC_RELEASE_VERSION 同步；LINEAGE 0.9.0 行对外列记 f0.9，FULL_VERSION 保持 f0.9.0（/health 不变）。
-PUBLIC_RELEASE_VERSION = "f0.9"
+PUBLIC_RELEASE_VERSION = "f0.9+"
 
 # v20 deliberately has no current mythological codename.  Keep the symbols as
 # ``None`` for old integrations that import them, but all public/runtime

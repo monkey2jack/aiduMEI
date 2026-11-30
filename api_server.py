@@ -386,39 +386,32 @@ def _request_authorized(request: Request) -> bool:
 
 
 def _is_test_client(host: str) -> bool:
-    """v22.0（雷霆审计 B4 · GLM F-06）：测试客户端身份判定。
+    """ASGI 测试占位符只在测试 fixture 显式开启时视为本地。
 
-    host 是 IP 才有网络语义——非法 IP 才有可能是伪造。`testclient` 是
-    ASGI 直连测试客户端的无 TCP 对端占位符，真实网络请求的 client.host
-    一定是 IP，所以这条在生产里不可能被利用。
-    默认信任测试客户端（测试基座不中断）；`AIDUMEI_TEST_CLIENT_TRUST=0`
-    可在加固部署里强制拒绝。
+    非 IP 的名字没有可信 TCP 来源语义；生产默认拒绝这个特殊占位符，
+    测试基座使用 AIDUMEI_TEST_CLIENT_TRUST=1，不能依赖隐式默认信任。
     """
-    if host.strip().lower() != "testclient":
-        return True
-    return _os.environ.get("AIDUMEI_TEST_CLIENT_TRUST", "").strip() != "0"
+    return (host.strip().lower() == "testclient"
+            and _os.environ.get("AIDUMEI_TEST_CLIENT_TRUST", "0").strip() == "1")
 
 
 def _client_is_loopback(request: "Request") -> bool:
     """请求是否来自回环。
 
-    非 IP 形态的 `client.host`（ASGI 直连测试客户端报的是 "testclient"）视为本地：
-    真实网络请求的 client.host 一定是 IP，所以这条在生产里不可能被利用；而把它
-    判成「非回环」会让所有不配凭据的用例集体 503 —— 那是拿测试基座换一个假的
-    严格。取舍写在这里，**别把它放宽成「任意字符串都放行」**。
-    拿不到来源时 fail-closed（当作非回环）。
+    ASGI 测试客户端的 "testclient" 占位符需要 fixture 显式开启；
+    其余来源按实际 IP 判定，拿不到来源时 fail-closed（当作非回环）。
     """
     import ipaddress
     client = getattr(request, "client", None)
     host = (getattr(client, "host", "") or "").strip()
     if not host:
         return False
-    if host == "testclient":
+    if host.lower() == "testclient":
         return _is_test_client(host)
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
-        return host in ("localhost", "testclient")
+        return host == "localhost"
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -674,19 +667,16 @@ def _enforce_public_binding_policy() -> None:
     判据用 `_auth_enabled()`（token 或 UI 口令任一）而不是原来的 `_api_token()`：
     只配了 UI 口令的部署，middleware 其实会鉴权，原判据会误报。
     """
-    # v20.4.0（三方审计 P1-10 · 动态审计 🟡-2）：TRUST_PROXY=1 且无凭据时，
-    # 三道防线（反代痕迹 503 / Host 校验 / 浏览器跨站写拒绝）被一个开关
-    # 同时旁路，而此前只有一行 INFO。动态审计实测该形态下带 XFF 的请求可打通
-    # /facts、/config、/delete_all。这里升 WARNING 并把三项让渡逐条点名 ——
-    # 部署方必须知道自己让渡的不是一项。
+    host = _detect_bind_host()
     if _trust_proxy_enabled() and not _auth_enabled():
         logger.warning(
             "⚠️ [Security] AIDUMEI_TRUST_PROXY=1 且未配置任何凭据：以下三道防线"
-            "已全部让渡给反代 —— ① 带反代痕迹（X-Forwarded-For 等）的请求不再 503；"
+            "将全部让渡给反代 —— ① 带反代痕迹（X-Forwarded-For 等）的请求不再 503；"
             "② Host 校验（防 DNS rebinding）关闭；③ 浏览器跨站写拒绝关闭。"
-            "反代必须自行承担鉴权与 Host 路由，强烈建议改配 AIDUMEM_API_TOKEN。")
-    host = _detect_bind_host()
-    if host in ("127.0.0.1", "localhost", "::1"):
+            "必须配置凭据，或完成无凭据部署的双显式确认。")
+    # 同机反代的 TCP 对端也是回环；TRUST_PROXY 无凭据会让渡请求期三道防线，
+    # 因此不能在这里按 loopback 提前放行。沿用公开无鉴权的双显式确认门槛。
+    if host in _LOOPBACK_HOSTS and not _trust_proxy_enabled():
         return
     if _auth_enabled():
         return

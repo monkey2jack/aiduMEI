@@ -1104,6 +1104,7 @@ def score_and_rank_candidates(
     # v21.2 M2：本次会话 id。两条召回路（RecallEngine / recall_funnel）都
     # 汇到本函数，回声抑制放这里 = 一处生效两路覆盖。空值 = 不过滤。
     session_id: str = "",
+    include_test: bool = False,
 ) -> List[dict]:
     """统一候选记忆打分与排序入口。
 
@@ -1115,6 +1116,10 @@ def score_and_rank_candidates(
     直方图与遥测回写拆成上方「打分因子」一节的纯函数；判据、字段、
     取字段顺序、异常语义逐行未动。
     """
+    if not candidates:
+        return []
+    from ducky.write_policy import filter_recall_candidates
+    candidates = filter_recall_candidates(candidates, include_test=include_test)
     if not candidates:
         return []
 
@@ -1198,6 +1203,13 @@ def score_and_rank_candidates(
     scored, _score_filtered = _apply_score_floor(scored)
 
     _report_gate_telemetry(_evidence_filtered, _score_filtered, _gate_on, _hist)
+
+    # Fold complete duplicate facts before MMR spends the requested slots.
+    # The already-expanded pool supplies distinct replacements without new calls.
+    from ducky.recall_output import fold_recall_candidates
+    _before_fold = len(scored)
+    scored = fold_recall_candidates(scored, user_id=user_id, bank_id=bank_id)
+    _set_gate_telemetry(output_duplicates_folded=_before_fold - len(scored))
 
     # v21.2 M4：最终截断走 MMR 多样性选择（开关关时逐条等价于 scored[:limit]）。
     # protect_ignited=True：本函数看到的是 IGNITION_BOOST **之前**的分，

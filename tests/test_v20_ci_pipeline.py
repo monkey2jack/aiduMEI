@@ -145,7 +145,7 @@ def test_a_workflow_actually_runs_the_test_suite():
 
 
 def test_test_workflow_is_reusable_and_triggers_on_push_and_pr():
-    """★ 触发面必须与**当前交付策略**逐字对齐（v20.4.1a 起：PR 全量 + main 精简）。
+    """★ PR、main 直推与手动复验都必须运行核心服务端测试。
 
     策略沿革：
     - v20.0.1-pre（2026-08-25，SOP 铁律 16）：对外分发面收缩后改为「只留
@@ -155,8 +155,7 @@ def test_test_workflow_is_reusable_and_triggers_on_push_and_pr():
       pytest / pip-audit / gitleaks 全都不在提交链路上，是全仓唯一的
       元问题。经维护者裁决恢复自动触发，但保留噪音控制：
         · pull_request：全量（含 pytest job），对外贡献的强制门禁；
-        · push → main：精简 —— pytest job 以 `if` 跳过（PR 已把关、
-          维护者直推有本地 push_gate 把关），辅助 job 照跑；
+        · 2026-11-30 维护：push → main 同样全量，不再用噪音控制跳过核心测试；
         · workflow_dispatch / workflow_call：保留（手动 + 发布复用）。
         · schedule：v20.5.0 正式版新增（Sonnet 5 外审 P0-3，维护者拍板）——
           每周 cron 全量 + 依赖扫描定时化，两次提交间新披露的 CVE 不再靠手动。
@@ -175,7 +174,7 @@ def test_test_workflow_is_reusable_and_triggers_on_push_and_pr():
     assert triggers == {"pull_request", "push", "schedule", "workflow_dispatch", "workflow_call"}, (
         f"test.yml 触发面与 v20.5.0 策略不符：现有 {sorted(triggers)}，"
         "应恰为 {pull_request, push, schedule, workflow_dispatch, workflow_call}。"
-        "缺 pull_request = 外审点名的元问题复活；缺 push = main 失去精简集；"
+        "缺 pull_request = 外审点名的元问题复活；缺 push = main 失去验证；"
         "缺 workflow_call = 发布流水线无法依赖测试；缺 workflow_dispatch = 手动跑不了；"
         "缺 schedule = 依赖扫描退回手动触发"
     )
@@ -184,13 +183,17 @@ def test_test_workflow_is_reusable_and_triggers_on_push_and_pr():
     assert isinstance(push, dict) and push.get("branches") == ["main"], (
         f"push 触发必须限定 branches: [main]，现有：{push!r}"
     )
-    # pytest job 在 push 事件上必须跳过（PR 已全量把关；直推 main 走本地
-    # push_gate）。删掉这个 if 等于 main 精简集策略名存实亡。
+    # 直推同样需要完整结果；不允许 job 条件将任一种事件静默排除。
     pytest_job = (wf.get("jobs") or {}).get("pytest") or {}
-    assert "github.event_name != 'push'" in str(pytest_job.get("if") or ""), (
-        "pytest job 缺少 `if: github.event_name != 'push'` —— "
-        "push→main 精简集策略被破坏（Actions 邮件噪音回归）"
-    )
+    assert pytest_job and not pytest_job.get("if"), "核心 pytest job 不得按事件跳过"
+
+
+def test_ci_reports_the_original_test_result_without_rerunning_the_suite():
+    job = (_workflows()["test.yml"].get("jobs") or {}).get("pytest") or {}
+    test_steps = [step for step in job.get("steps", []) if "pytest tests/" in str(step.get("run", ""))]
+    assert len(test_steps) == 1, "全套只执行一次，收尾应报告该次结果而不是另跑一遍"
+    run = test_steps[0]["run"]
+    assert "pipefail" in run and "--junitxml=" in run, "保存机器回执且保留 pytest 真实退出码"
 
 
 def test_ci_pins_the_host_discovery_axis_so_skips_are_reproducible():

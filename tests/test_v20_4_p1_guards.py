@@ -155,7 +155,9 @@ def test_trust_proxy_without_credential_warns_three_concessions(monkeypatch, cap
     monkeypatch.delenv("AIDUMEM_API_TOKEN", raising=False)
     monkeypatch.setattr(srv, "_auth_enabled", lambda: False)
     monkeypatch.setattr(srv, "_detect_bind_host", lambda: "127.0.0.1")
-    with caplog.at_level(logging.WARNING):
+    monkeypatch.delenv("AIDUMEM_ALLOW_INSECURE_PUBLIC", raising=False)
+    monkeypatch.delenv("AIDUMEI_I_CONFIRM_PUBLIC_NO_AUTH", raising=False)
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError):
         srv._enforce_public_binding_policy()
     text = caplog.text
     assert "三道防线" in text, "无凭据 + TRUST_PROXY=1 没有打醒目 WARN（动态审计 🟡-2）"

@@ -552,6 +552,50 @@ def _is_timeout(exc: BaseException) -> bool:
     return isinstance(exc, TimeoutError)
 
 
+def _is_retryable_rerank_connection(exc: BaseException) -> bool:
+    """Retry a failed read-only connection, never a timeout or TLS rejection."""
+    if _is_timeout(exc):
+        return False
+    try:
+        import requests
+        if isinstance(exc, requests.exceptions.SSLError):
+            return False
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return True
+    except ImportError:
+        pass
+    return isinstance(exc, ConnectionError)
+
+
+def _rr_call_with_connection_retry(handler, cfg: dict, query: str, docs: list,
+                                   top: int, timeout_s: float, telem: dict) -> list:
+    """At most two attempts share the original call and request deadlines."""
+    deadline = time.monotonic() + timeout_s
+    backoff_s = 0.05
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        request_remaining = _rr_remaining_s()
+        if request_remaining is not None:
+            remaining = min(remaining, request_remaining)
+        call_cfg = dict(cfg, _timeout=(min(remaining, 3.05), remaining))
+        telem["attempts"] = attempt + 1
+        try:
+            return _rr_call_bounded(handler, call_cfg, query, docs, top, remaining)
+        except Exception as exc:
+            if attempt or not _is_retryable_rerank_connection(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            request_remaining = _rr_remaining_s()
+            if request_remaining is not None:
+                remaining = min(remaining, request_remaining)
+            if remaining < backoff_s + 0.15:
+                telem["retry_skipped"] = "budget_exhausted"
+                raise
+            telem.update(retries=1, retry_reason="connection", retry_wait_ms=50)
+            time.sleep(backoff_s)
+    raise AssertionError("unreachable rerank retry state")
+
+
 def rerank(query: str, documents: list[str], top_n: int = 10) -> list[dict]:
     """
     调用配置好的 reranker 做重排序。返回 [{index, relevance_score}, ...] 按分数降序。
@@ -631,7 +675,7 @@ def rerank(query: str, documents: list[str], top_n: int = 10) -> list[dict]:
         if needs_base_url:
             from ducky.security.egress import guard_url
             guard_url(base_url, "rerank")  # f0.8：外呼前复检目的地址
-        out = _rr_call_bounded(handler, call_cfg, query, docs, top, timeout_s)
+        out = _rr_call_with_connection_retry(handler, call_cfg, query, docs, top, timeout_s, telem)
         telem["latency_ms"] = round((time.time() - t0) * 1000, 1)
         telem["status"] = "ok" if out else "empty"
         telem["returned"] = len(out)
@@ -647,7 +691,7 @@ def rerank(query: str, documents: list[str], top_n: int = 10) -> list[dict]:
             telem.update(status="timeout", degraded=True, error="timeout")
             logger.info("rerank (%s) 超时 %.0fms，本次返回未重排结果", provider, timeout_s * 1000)
             return []
-        telem["status"] = "error"
+        telem.update(status="error", degraded=True)
         telem["error"] = str(e)[:200]
         logger.warning(f"rerank ({provider}) 调用失败: {e}")
         return []

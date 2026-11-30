@@ -1975,6 +1975,46 @@ def summary(user_id: str, bank_id: str, *, since: str = "") -> dict:
 
 
 # ══ P3 / P6 / P9 — recall side ═══════════════════════════════════════════
+_TEST_MEMORY_RE = re.compile(
+    r"我在测试|自动沉淀验证|审计暗号|\[(?:test-memory|audit-probe)\]", re.I)
+_LOW_INFORMATION_NOISE = frozenset({"empty", "punctuation_only", "too_short", "ack", "test_ping"})
+_RECALL_ACK_RE = re.compile("(?:" + "|".join(sorted(
+    (re.escape(_norm_short(word)) for word in _ACK_WORDS), key=len, reverse=True)) + ")+")
+
+
+def recall_exclusion_reason(text: str, md: dict | None = None) -> str:
+    """Conservative recall policy; raw records remain available for inspection.
+
+    An engineering memory mentioning testing is ordinary knowledge. Only
+    explicit probe markers or declared test provenance make it test data.
+    """
+    meta = md if isinstance(md, dict) else {}
+    if str(meta.get("provenance") or "").lower() == "test" or _TEST_MEMORY_RE.search(text or ""):
+        return "test"
+    if meta.get("recall_excluded") in ("test", "low_information"):
+        return meta["recall_excluded"]
+    noise = is_noise(text)
+    # classify() also marks short replies with an acknowledgement prefix as
+    # daily; that broad advisory rule must not hide a fact such as "good result".
+    if noise == "ack" and not _RECALL_ACK_RE.fullmatch(_norm_short(text)):
+        return ""
+    return "low_information" if noise in _LOW_INFORMATION_NOISE else ""
+
+
+def filter_recall_candidates(results: list, *, include_test: bool = False) -> list:
+    """Exclude probe data and standalone fragments before they consume slots."""
+    kept = []
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("memory") or item.get("data") or item.get("content") or "")
+        reason = recall_exclusion_reason(text, item.get("metadata"))
+        if reason and not (reason == "test" and include_test):
+            continue
+        kept.append(item)
+    return kept
+
+
 def annotate_results(results: list) -> None:
     """Mark each recall row with its provenance (P3) and layer (P6)."""
     for it in results or []:

@@ -50,7 +50,8 @@ import logging
 logging.disable(logging.CRITICAL)
 from fastapi.testclient import TestClient
 from api_server import app
-c = TestClient(app, raise_server_exceptions=False)
+c = TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000),
+               base_url="http://127.0.0.1")
 SCOPE = {"user_id": "first_run", "bank_id": "default"}
 GENERIC = {**SCOPE, "query": "网关端口是多少", "content": "网关端口是 22012",
            "messages": "网关端口是 22012", "memory_id": "probe-id",

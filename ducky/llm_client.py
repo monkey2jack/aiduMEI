@@ -30,6 +30,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 import requests
@@ -90,8 +91,11 @@ def llm_slot(origin: str = "call_llm"):
 # ── f0.3（A5）：LLM 调用结局账本（按小时分桶，跨进程） ──────────────────────
 LLM_OUTCOMES_FILE = "llm_outcomes.json"
 OUTCOME_KINDS = ("ok", "failed", "gate_timeout")
+ATTEMPT_STAGES = ("primary", "fallback")
+ATTEMPT_REASONS = ("empty_content", "http_401", "http_502", "http_other", "timeout", "exception")
 _OUTCOME_KEEP_HOURS = 24 * 8
 _outcome_thread_lock = threading.Lock()
+_attempt_failure: ContextVar[Optional[str]] = ContextVar("llm_attempt_failure", default=None)
 
 
 def llm_outcomes_path() -> str:
@@ -125,7 +129,7 @@ def _outcome_file_lock(path: str):
                 os.close(fd)  # 关闭即释放 flock
 
 
-def _read_outcomes(path: str) -> dict:
+def _read_outcome_ledger(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -134,8 +138,16 @@ def _read_outcomes(path: str) -> dict:
     except (OSError, ValueError) as exc:
         logger.debug("LLM 结局账本读不出（按空账处理）: %s", exc)
         return {}
-    hours = data.get("hours") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def _read_outcomes(path: str) -> dict:
+    hours = _read_outcome_ledger(path).get("hours")
     return hours if isinstance(hours, dict) else {}
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _bump(hours: dict, key: str, origin: str, outcome: str) -> None:
@@ -145,7 +157,21 @@ def _bump(hours: dict, key: str, origin: str, outcome: str) -> None:
     counts = bucket.get(origin)
     if not isinstance(counts, dict):
         counts = bucket[origin] = {}
-    counts[outcome] = int(counts.get(outcome) or 0) + 1
+    counts[outcome] = _count(counts.get(outcome)) + 1
+
+
+def _write_outcome_ledger(path: str, data: dict, ts: float) -> None:
+    """两条写线共用锁内读改写，互留最终结局与阶段记录；旧 schema 仍可读。"""
+    cutoff = _hour_key(ts - _OUTCOME_KEEP_HOURS * 3600)
+    for section in ("hours", "attempt_hours"):
+        buckets = data.get(section)
+        if isinstance(buckets, dict):
+            data[section] = {k: v for k, v in buckets.items() if str(k) >= cutoff}
+    data["schema"] = 2 if "attempt_hours" in data else 1
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, sort_keys=True)
+    os.replace(tmp, path)
 
 
 def record_llm_outcome(outcome: str, *, origin: str, now: Optional[float] = None) -> None:
@@ -156,16 +182,88 @@ def record_llm_outcome(outcome: str, *, origin: str, now: Optional[float] = None
     path = llm_outcomes_path()
     try:
         with _outcome_file_lock(path):
-            hours = _read_outcomes(path)
+            data = _read_outcome_ledger(path)
+            hours = data.get("hours")
+            if not isinstance(hours, dict):
+                hours = data["hours"] = {}
             _bump(hours, _hour_key(ts), str(origin or "unknown"), outcome)
-            cutoff = _hour_key(ts - _OUTCOME_KEEP_HOURS * 3600)
-            kept = {k: v for k, v in hours.items() if str(k) >= cutoff}
-            tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"schema": 1, "hours": kept}, fh, sort_keys=True)
-            os.replace(tmp, path)
+            _write_outcome_ledger(path, data, ts)
     except (OSError, TypeError, ValueError) as exc:
         logger.debug("LLM 结局记账跳过: %s", exc)
+
+
+def record_llm_attempt(outcome: str, *, stage: str, duration_ms: int,
+                       reason: Optional[str] = None, origin: str = "call_llm",
+                       now: Optional[float] = None) -> None:
+    """只记类别和耗时，不记模型、正文、密钥；一次占槽外呼算一个样本。"""
+    if stage not in ATTEMPT_STAGES:
+        return
+    if outcome not in OUTCOME_KINDS:
+        outcome = "failed"
+    if outcome == "failed" and reason not in ATTEMPT_REASONS:
+        reason = "exception"
+    ts = time.time() if now is None else now
+    path = llm_outcomes_path()
+    try:
+        with _outcome_file_lock(path):
+            data = _read_outcome_ledger(path)
+            attempts = data.get("attempt_hours")
+            if not isinstance(attempts, dict):
+                attempts = data["attempt_hours"] = {}
+            bucket = attempts.get(_hour_key(ts))
+            if not isinstance(bucket, dict):
+                bucket = attempts[_hour_key(ts)] = {}
+            stages = bucket.get(str(origin or "unknown"))
+            if not isinstance(stages, dict):
+                stages = bucket[str(origin or "unknown")] = {}
+            counts = stages.get(stage)
+            if not isinstance(counts, dict):
+                counts = stages[stage] = {}
+            counts[outcome] = _count(counts.get(outcome)) + 1
+            if outcome == "failed":
+                counts[reason] = _count(counts.get(reason)) + 1
+            elapsed = _count(duration_ms)
+            counts["duration_ms_sum"] = _count(counts.get("duration_ms_sum")) + elapsed
+            counts["duration_ms_max"] = max(_count(counts.get("duration_ms_max")), elapsed)
+            _write_outcome_ledger(path, data, ts)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.debug("LLM 阶段记账跳过: %s", exc)
+
+
+def llm_attempt_window(hours: int = 1, *, now: Optional[float] = None,
+                       path: Optional[str] = None) -> dict:
+    """UTC 小时桶汇总（含当前桶），不是严格滚动窗口；无样本的比率为 null。"""
+    ts = time.time() if now is None else now
+    target = path or llm_outcomes_path()
+    data = _read_outcome_ledger(target)
+    buckets = data.get("attempt_hours")
+    buckets = buckets if isinstance(buckets, dict) else {}
+    by_stage = {stage: {kind: 0 for kind in (*OUTCOME_KINDS, *ATTEMPT_REASONS,
+                                            "duration_ms_sum", "duration_ms_max")}
+                for stage in ATTEMPT_STAGES}
+    for key in {_hour_key(ts - h * 3600) for h in range(max(int(hours), 1))}:
+        bucket = buckets.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        for stages in bucket.values():
+            if not isinstance(stages, dict):
+                continue
+            for stage, totals in by_stage.items():
+                counts = stages.get(stage)
+                if not isinstance(counts, dict):
+                    continue
+                for kind in totals:
+                    n = _count(counts.get(kind))
+                    totals[kind] = max(totals[kind], n) if kind == "duration_ms_max" else totals[kind] + n
+    for totals in by_stage.values():
+        total = sum(totals[kind] for kind in OUTCOME_KINDS)
+        totals["sample_size"] = total
+        totals["success_rate"] = totals["ok"] / total if total else None
+        totals["duration_ms_mean"] = round(totals["duration_ms_sum"] / total, 2) if total else None
+    return {"window_hours": max(int(hours), 1), "window_kind": "utc_hour_buckets",
+            "strict_rolling": False, "current_hour_utc": _hour_key(ts) + ":00:00Z",
+            "sample_size": sum(v["sample_size"] for v in by_stage.values()),
+            "by_stage": by_stage, "ledger_present": os.path.exists(target)}
 
 
 def llm_outcome_window(hours: int = 24, *, now: Optional[float] = None,
@@ -256,6 +354,14 @@ def get_llm_config() -> dict:
             llm_cfg = raw.get("llm", {}).get("config", {}) or {}
             cfg["model"] = llm_cfg.get("model", "")
             cfg["base_url"] = llm_cfg.get("openai_base_url", "")
+            effort = llm_cfg.get("reasoning_effort")
+            if isinstance(effort, str) and effort.strip():
+                cfg["reasoning_effort"] = effort.strip()
+            # This direct OpenAI-compatible channel has no portable mapping
+            # for this provider-specific option. Report its presence, never
+            # its value or a claim that it disabled model-side reasoning.
+            if "enable_thinking" in llm_cfg:
+                cfg["ignored_config_keys"] = ["enable_thinking"]
             # f0·fallback（2026-11-24）：主备链 —— llm.config.fallbacks 列表，
             # 主模型无内容/异常时依次降级（f0 → f0.a）。仅 call_llm 直连线消费，
             # 其余调用方读 cfg["model"] 等旧键不受影响。
@@ -439,11 +545,13 @@ def _post_completion(endpoint: str, api_key: str, model: str, messages: list,
         body.pop("reasoning_effort", None)
         r = _send(body)
     if r.status_code != 200:
-        logger.warning(f"LLM 直接调用失败: HTTP {r.status_code} {r.text[:200]}")
+        _attempt_failure.set(f"http_{r.status_code}" if r.status_code in (401, 502) else "http_other")
+        logger.warning("LLM 直接调用失败: HTTP %s", r.status_code)
         return None, False
     content = _parse_completion_body(r.text)
     if content:
         return content, False
+    _attempt_failure.set("empty_content")
     # 探测「推理截断」：content 空 + finish_reason=length + 有 reasoning_content
     try:
         data = json.loads(r.text.strip().splitlines()[0].removeprefix("data:").strip())
@@ -467,23 +575,53 @@ def _models_chain(cfg: dict) -> list:
     return chain
 
 
+def _completion_attempt(endpoint: str, api_key: str, model: str, messages: list,
+                        max_tokens: int, temperature: float, timeout: int,
+                        reasoning_effort: Optional[str], stage: str) -> tuple[Optional[str], bool]:
+    """保留二元返回契约；ContextVar 仅在本次尝试存活，线程间与后续调用不串。"""
+    token = _attempt_failure.set(None)
+    started = time.monotonic()
+    outcome, reason = "failed", "exception"
+    try:
+        with llm_slot("call_llm"):
+            content, truncated = _post_completion(
+                endpoint, api_key, model, messages, max_tokens, temperature, timeout,
+                reasoning_effort=reasoning_effort)
+        outcome = "ok" if content else "failed"
+        reason = None if content else (_attempt_failure.get() or "empty_content")
+        return content, truncated
+    except LLMConcurrencyTimeout:
+        outcome, reason = "gate_timeout", None
+        raise
+    except (requests.Timeout, TimeoutError):
+        reason = "timeout"
+        raise
+    finally:
+        _attempt_failure.reset(token)
+        record_llm_attempt(outcome, stage=stage, reason=reason,
+                           duration_ms=max(0, round((time.monotonic() - started) * 1000)))
+
+
 def _complete_with_model(endpoint: str, api_key: str, model: str, messages: list,
                          max_tokens: int, temperature: float, timeout: int,
-                         reasoning_effort: Optional[str]) -> Optional[str]:
+                         reasoning_effort: Optional[str], stage: str = "primary") -> Optional[str]:
     """单个模型的一次外呼；推理截断时放大预算重试一次（🔴-B 根治，v19.4.0）。"""
-    with llm_slot("call_llm"):
-        content, truncated = _post_completion(
-            endpoint, api_key, model, messages,
-            max_tokens, temperature, timeout, reasoning_effort=reasoning_effort)
+    content, truncated = _completion_attempt(
+        endpoint, api_key, model, messages, max_tokens, temperature, timeout, reasoning_effort, stage)
     if content or not truncated:
         return content
     retry_budget = min(max_tokens * 4, 4096)
     logger.info("LLM 推理截断（思考耗尽预算），放大预算重试: %d → %d", max_tokens, retry_budget)
-    with llm_slot("call_llm"):
-        content, _ = _post_completion(
-            endpoint, api_key, model, messages,
-            retry_budget, temperature, timeout, reasoning_effort=reasoning_effort)
+    content, _ = _completion_attempt(
+        endpoint, api_key, model, messages, retry_budget, temperature, timeout, reasoning_effort, stage)
     return content
+
+
+class _ConfiguredReasoningEffort:
+    pass
+
+
+_CONFIGURED_REASONING_EFFORT = _ConfiguredReasoningEffort()
 
 
 def call_llm(
@@ -493,7 +631,7 @@ def call_llm(
     max_tokens: int = 1024,
     temperature: float = 0.3,
     timeout: int = 45,
-    reasoning_effort: Optional[str] = None,
+    reasoning_effort: Optional[str] | _ConfiguredReasoningEffort = _CONFIGURED_REASONING_EFFORT,
 ) -> Optional[str]:
     """
     直接调用配置好的 LLM，返回 assistant 文本；失败返回 None（调用方降级）。
@@ -504,7 +642,7 @@ def call_llm(
         max_tokens: 输出上限
         temperature: 采样温度（认知类任务用低温度求稳定）
         timeout: 请求超时秒数
-        reasoning_effort: 推理模型的思考力度（low/medium/high）；None 不发送。网关拒收时自动去掉重试
+        reasoning_effort: 默认读配置；显式值覆盖配置，显式 None 不发送。网关拒收时自动去掉重试
 
     🔴-B 根治（v19.4.0 生产实测补强）：上游网关的推理模型，
     请求级 reasoning_effort/enable_thinking 均被网关无视；小预算下思考耗尽
@@ -522,6 +660,11 @@ def call_llm(
     if not cfg.get("api_key") or not cfg.get("model"):
         logger.debug("LLM 未配置，跳过直接调用")
         return None
+
+    if reasoning_effort is _CONFIGURED_REASONING_EFFORT:
+        reasoning_effort = cfg.get("reasoning_effort")
+    if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+        reasoning_effort = None
 
     messages = []
     if system:
@@ -548,11 +691,12 @@ def call_llm(
         for idx, model in enumerate(chain):
             try:
                 content = _complete_with_model(endpoint, cfg["api_key"], model, messages,
-                                               max_tokens, temperature, timeout, reasoning_effort)
+                                               max_tokens, temperature, timeout, reasoning_effort,
+                                               stage="primary" if idx == 0 else "fallback")
             except LLMConcurrencyTimeout:
                 raise
             except Exception as e:
-                logger.warning("LLM 直接调用异常（%s）: %s", model, e)
+                logger.warning("LLM 直接调用异常（%s）: %s", model, type(e).__name__)
                 content = None
             if content:
                 outcome = "ok"

@@ -8,7 +8,6 @@ Aletheia Memory 设计哲学：
 - 每步决策可追溯、可调试
 """
 
-import hashlib
 import os
 import time
 from ducky.scoring import score_and_rank_candidates, logging
@@ -92,7 +91,7 @@ def _apply_ignition(query: str, candidates: list, enable_ignition: bool):
         return [], candidates, None
 
 
-def _dedup_candidates(ignited: list, remaining: list):
+def _dedup_candidates(ignited: list, remaining: list, *, user_id: str = "", bank_id: str = ""):
     """Stage 3: 去重 — 相同 memory 文本去重，ignition 优先。返回 (deduped_ignited, deduped_remaining, stage)。
 
     f0.6 W-05（memoh 审计 P1-1）：去重键从 text[:100] 改为全文 SHA1——
@@ -101,31 +100,13 @@ def _dedup_candidates(ignited: list, remaining: list):
     真正的全同文本，丢弃数进 stage 可观测。
     """
     t0 = time.time()
-    seen = set()
-    deduped_ignited = []
-    dedup_dropped = 0
-    for item in ignited:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("memory", "")
-        key = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
-        if key not in seen:
-            seen.add(key)
-            deduped_ignited.append(item)
-        else:
-            dedup_dropped += 1
-
-    deduped_remaining = []
-    for item in remaining:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("memory", "")
-        key = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
-        if key not in seen:
-            seen.add(key)
-            deduped_remaining.append(item)
-        else:
-            dedup_dropped += 1
+    from ducky.recall_output import fold_recall_candidates
+    # Ignition stays first; folding now also preserves the suppressed source refs.
+    ignited_count = len(fold_recall_candidates(ignited, user_id=user_id, bank_id=bank_id))
+    all_candidates = ignited + remaining
+    deduped = fold_recall_candidates(all_candidates, user_id=user_id, bank_id=bank_id)
+    deduped_ignited, deduped_remaining = deduped[:ignited_count], deduped[ignited_count:]
+    dedup_dropped = sum(isinstance(item, dict) for item in all_candidates) - len(deduped)
     stage = {
         "name": "dedup",
         "ignited": len(deduped_ignited),
@@ -316,7 +297,8 @@ def funnel_search(memory, query: str, user_id: str, limit: int = 10,
         return {"results": [], "trace": {"stages": stages, "total_ms": int((time.time()-start)*1000), "final_count": 0, "has_ignition": len(ignited) > 0}}
 
     # Stage 3: 去重 — 相同 memory 文本去重，ignition 优先
-    deduped_ignited, deduped_remaining, stage = _dedup_candidates(ignited, remaining)
+    deduped_ignited, deduped_remaining, stage = _dedup_candidates(
+        ignited, remaining, user_id=user_id, bank_id=bank_id)
     stages.append(stage)
 
     # Stage 4: 时间衰减 — 仅对非 Ignition 记忆降权

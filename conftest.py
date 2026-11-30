@@ -128,6 +128,16 @@ os.environ["AIDUMEI_SEARCH_CACHE_TTL_S"] = "0"
 os.environ["AIDUMEI_RERANK_CACHE_TTL_S"] = "0"
 os.environ["AIDUMEI_RERANK_BREAKER_FAILS"] = "0"
 
+
+@pytest.fixture(autouse=True)
+def _explicit_asgi_testclient_trust():
+    """测试的 ASGI 占位符显式启用；产品默认不信任 testclient。"""
+    # 独立上下文不提前实例化共享 monkeypatch fixture，保留隔离护栏的收尾顺序。
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("AIDUMEI_TEST_CLIENT_TRUST", "1")
+        yield
+
+
 if REDIRECTED_DATA_DIR and OWNS_REDIRECTED_DIR:
     # 只删自己建的那一个：沿用别人（父进程）目录的进程一律不许碰。
     # 删不掉（还有连接没关）也不许让退出码变红——清理失败是清理的问题，

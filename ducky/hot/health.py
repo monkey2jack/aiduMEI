@@ -368,6 +368,29 @@ def _auth_gate_enabled() -> bool:
         return True
 
 
+def _llm_channel_probe(warnings: list) -> dict:
+    """仅授权视图读取被动账本；不外呼、不改变匿名健康结论。"""
+    try:
+        from ducky.llm_client import get_llm_config, llm_attempt_window
+        probe = llm_attempt_window(1)
+        ignored = get_llm_config().get("ignored_config_keys", [])
+        probe["ignored_config_keys"] = ["enable_thinking"] if "enable_thinking" in ignored else []
+        if probe["ignored_config_keys"]:
+            warnings.append(
+                "llm_config_ignored: enable_thinking is not sent by the direct LLM channel; "
+                "it does not prove model-side reasoning is disabled.")
+        primary = probe["by_stage"]["primary"]
+        if primary["sample_size"] and primary["success_rate"] < 0.5:
+            warnings.append(
+                "llm_primary_success_rate_low: current UTC hour bucket (not a strict rolling hour); "
+                f"{primary['ok']}/{primary['sample_size']} primary attempts succeeded (<50%).")
+        return probe
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"error": type(exc).__name__, "window_hours": 1,
+                "window_kind": "utc_hour_buckets", "strict_rolling": False,
+                "sample_size": None, "by_stage": None}
+
+
 def _resolve_authz(request: Request) -> tuple[bool, bool]:
     """（门禁是否启用, 本请求是否已授权）—— /health 与 /diagnostics 共用。"""
     from ducky.security.auth import SESSION_COOKIE_NAME, validate_session
@@ -1197,6 +1220,7 @@ def register_health_routes(app: FastAPI) -> None:
         # f0.3（A6）：consolidator 最近一轮的运行摘要（只进授权视图；告警进 warnings，
         # 不进 degraded —— 匿名公开视图不因它有任何变化）。模块级函数、零分支调用。
         probes["consolidator"] = _consolidator_probe(warnings)
+        probes["llm_channel"] = _llm_channel_probe(warnings)
         # f0.7 P3-4：宿主接线状态（最近一次带宿主溯源的写入）；只进授权视图，告警进 warnings
         try:
             from ducky import host_wiring
