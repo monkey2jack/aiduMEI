@@ -334,6 +334,10 @@ def test_standalone_integrations_share_the_same_env_chain():
     checked = set()
     for path in guard._iter_credential_consumers():
         rel = str(path.relative_to(_ROOT))
+        if guard._requires_explicit_test_scope(path):
+            guard._assert_explicit_test_scope_contract(path)
+            checked.add(rel)
+            continue
         if not guard._is_standalone_integration(path):
             continue
         checked.add(rel)

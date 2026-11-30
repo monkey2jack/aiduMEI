@@ -17,6 +17,54 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _known_keys(item, keys):
+    return isinstance(item, dict) and set(item).issubset(keys)
+
+
+def _read_block(rest, tag, wrapped=False):
+    content = rest
+    if wrapped:
+        if not content.startswith(UNTRUSTED_OPEN + "\n"):
+            raise ValueError("unknown_envelope")
+        content = content[len(UNTRUSTED_OPEN) + 1:]
+    opening, closing = "<" + tag + ">\n", "\n</" + tag + ">"
+    if not content.startswith(opening):
+        raise ValueError("unknown_envelope")
+    end = content.find(closing, len(opening))
+    if end < 0:
+        raise ValueError("unknown_envelope")
+    result = json.loads(content[len(opening):end],
+                        parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    tail = content[end + len(closing):]
+    if wrapped:
+        if not tail.startswith("\n</untrusted_content>"):
+            raise ValueError("unknown_envelope")
+        tail = tail[len("\n</untrusted_content>"):]
+    if tail and not tail.startswith("\n\n"):
+        raise ValueError("unknown_envelope")
+    return result, tail[2:] if tail else ""
+
+
+def _read_references(rest):
+    references = []
+    for tag in ("topic_context", "quoted_messages", "interactive_cards"):
+        if not rest.startswith(UNTRUSTED_OPEN + "\n<" + tag + ">\n"):
+            continue
+        rows, rest = _read_block(rest, tag, True)
+        if not isinstance(rows, list):
+            raise ValueError("unknown_envelope")
+        for row in rows:
+            keys = ({"messageId", "content"} if tag == "interactive_cards" else
+                    {"messageId", "senderId", "senderName", "senderType",
+                     "createdAt", "rawContentType", "content"})
+            if not _known_keys(row, keys) or "content" not in row:
+                raise ValueError("unknown_envelope")
+            if tag != "interactive_cards" and not isinstance(row["content"], str):
+                raise ValueError("unknown_envelope")
+            references.append(_json(row["content"]) if tag == "interactive_cards" else row["content"])
+    return references, rest
+
+
 def unwrap_bridge_envelope(value: str) -> tuple[str, bool]:
     unchanged = (value, False)
     if not isinstance(value, str):
@@ -30,70 +78,27 @@ def unwrap_bridge_envelope(value: str) -> tuple[str, bool]:
     if not rest.startswith("<bridge_context>\n"):
         return unchanged
 
-    def known(item, keys):
-        return isinstance(item, dict) and set(item).issubset(keys)
-
-    def read(tag, wrapped=False):
-        nonlocal rest
-        content = rest
-        if wrapped:
-            if not content.startswith(UNTRUSTED_OPEN + "\n"):
-                raise ValueError("unknown_envelope")
-            content = content[len(UNTRUSTED_OPEN) + 1:]
-        opening, closing = "<" + tag + ">\n", "\n</" + tag + ">"
-        if not content.startswith(opening):
-            raise ValueError("unknown_envelope")
-        end = content.find(closing, len(opening))
-        if end < 0:
-            raise ValueError("unknown_envelope")
-        result = json.loads(content[len(opening):end],
-                            parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
-        tail = content[end + len(closing):]
-        if wrapped:
-            if not tail.startswith("\n</untrusted_content>"):
-                raise ValueError("unknown_envelope")
-            tail = tail[len("\n</untrusted_content>"):]
-        if tail and not tail.startswith("\n\n"):
-            raise ValueError("unknown_envelope")
-        rest = tail[2:] if tail else ""
-        return result
-
     try:
-        context = read("bridge_context")
-        if (not known(context, {"chatId", "chatType", "senderId", "senderName", "senderType",
-                                "botOpenId", "mentions", "threadId", "messageIds", "source"})
+        context, rest = _read_block(rest, "bridge_context")
+        if (not _known_keys(context, {"chatId", "chatType", "senderId", "senderName", "senderType",
+                                      "botOpenId", "mentions", "threadId", "messageIds", "source"})
                 or not all(isinstance(context.get(k), str) for k in ("chatId", "chatType", "senderId"))
                 or context.get("source") not in ("im", "card", "comment")):
             return unchanged
         if rest.startswith("<bridge_instructions>\n"):
-            instructions = read("bridge_instructions")
+            instructions, rest = _read_block(rest, "bridge_instructions")
             if not isinstance(instructions, list) or not all(isinstance(v, str) for v in instructions):
                 return unchanged
-        references = []
-        for tag in ("topic_context", "quoted_messages", "interactive_cards"):
-            if not rest.startswith(UNTRUSTED_OPEN + "\n<" + tag + ">\n"):
-                continue
-            rows = read(tag, True)
-            if not isinstance(rows, list):
-                return unchanged
-            for row in rows:
-                keys = ({"messageId", "content"} if tag == "interactive_cards" else
-                        {"messageId", "senderId", "senderName", "senderType",
-                         "createdAt", "rawContentType", "content"})
-                if not known(row, keys) or "content" not in row:
-                    return unchanged
-                if tag != "interactive_cards" and not isinstance(row["content"], str):
-                    return unchanged
-                references.append(_json(row["content"]) if tag == "interactive_cards" else row["content"])
+        references, rest = _read_references(rest)
         if rest.startswith("<comment_context>\n"):
-            comment = read("comment_context")
-            if (not known(comment, {"commentScopeId", "isWholeDocument", "docsLink", "question", "quote"})
+            comment, rest = _read_block(rest, "comment_context")
+            if (not _known_keys(comment, {"commentScopeId", "isWholeDocument", "docsLink", "question", "quote"})
                     or not isinstance(comment.get("question"), str)):
                 return unchanged
             references.extend(v for v in (comment.get("quote"), comment["question"], comment.get("docsLink"))
                               if isinstance(v, str))
-        user_input = read("user_input")
-        if (rest or not known(user_input, {"text", "attachments"})
+        user_input, rest = _read_block(rest, "user_input")
+        if (rest or not _known_keys(user_input, {"text", "attachments"})
                 or not isinstance(user_input.get("text"), str)
                 or "attachments" in user_input and not isinstance(user_input["attachments"], list)):
             return unchanged

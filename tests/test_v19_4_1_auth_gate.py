@@ -455,6 +455,9 @@ def test_all_http_callers_carry_credentials():
     # 覆盖集合 = scripts/ + 仓库根（排除服务端自身），见 _iter_credential_consumers
     for path in _iter_credential_consumers():
         text = path.read_text(encoding="utf-8")
+        if _requires_explicit_test_scope(path):
+            _assert_explicit_test_scope_contract(path)
+            continue
         if _is_standalone_integration(path):
             if not _has_env_fallback_chain(text):
                 offenders.append(f"{path.name}: 独立集成件的凭据兜底链不完整")
@@ -579,7 +582,16 @@ _TARGETS_THIS_SERVICE = r"8767|8777|AIDUMEM_API_BASE|AIDUMEM_URL|AIDUMEM_UPSTREA
 #    这类调用方在源码里根本没有本服务的名字，正则天生看不见，只能**显式登记**。
 #    新增一个「打本服务、但地址靠参数/配置/环境注入」的文件，就往这里加一行；
 #    test_v19_4_2_auth_coverage.py 有一条完备性断言会强制你登记，删不掉也绕不开。
+# Acceptance launchers call this service with deliberately fresh credentials.
+# Production .env fallback is forbidden, and the behavioral contract below is
+# mandatory for both guard passes; this set is not an auth exemption.
+_EXPLICIT_TEST_SCOPE_CALLERS = {
+    "integrations/pi/test/run-real-service-cli.py",
+    "integrations/pi/test/run-deployed-service-cli.py",
+}
+
 _INJECTED_ADDRESS_CALLERS = {
+    *_EXPLICIT_TEST_SCOPE_CALLERS,
     "scripts/f08p_data_cleanup.py",  # --api 注入本服务 /delete，使用运行时 API token。
     "benchmarks/adapter.py",
     # f0.6+++ WP1 回归集 v3：--url 注入远端测试实例，带 AIDUMEI/AIDUMEM_API_TOKEN。
@@ -716,6 +728,16 @@ def _has_env_fallback_chain(text: str) -> bool:
     return "AIDUMEM_ENV_FILE" in text and ".aidumem/.env" in text
 
 
+def _requires_explicit_test_scope(path) -> bool:
+    return path.relative_to(_REPO_ROOT).as_posix() in _EXPLICIT_TEST_SCOPE_CALLERS
+
+
+def _assert_explicit_test_scope_contract(path):
+    from pi_cli_runner_contracts import assert_explicit_scope_runner
+
+    assert_explicit_scope_runner(path)
+
+
 def _iter_credential_consumer_shells():
     """同上，shell 侧：`scripts/` + `integrations/`（含子目录，如 cursor-hook/）。"""
     import pathlib
@@ -740,6 +762,9 @@ def test_scripts_share_single_credential_source():
     offenders = []
     for path in _iter_credential_consumers():
         text = path.read_text(encoding="utf-8")
+        if _requires_explicit_test_scope(path):
+            _assert_explicit_test_scope_contract(path)
+            continue
         if _is_standalone_integration(path):
             # integrations/ 下的文件会被拷进宿主 Agent / 编辑器配置独立运行，
             # 那里 import 不到 ducky。强行要求复用会换来一个「装上就崩」的插件。

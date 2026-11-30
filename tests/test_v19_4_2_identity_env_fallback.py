@@ -615,6 +615,16 @@ def test_legacy_deployment_behaviour_is_byte_identical(env_file, tmp_path):
 # 射程锁定：集合本身就是断言
 # ────────────────────────────────────────────────────────────────
 
+def test_pi_deployed_cli_requires_explicit_isolated_identity():
+    """Acceptance probes must reject production .env identity fallback."""
+    from pi_cli_runner_contracts import assert_explicit_scope_runner
+
+    evidence = assert_explicit_scope_runner(
+        _INTEGRATIONS / "pi/test/run-deployed-service-cli.py")
+    assert evidence["production_fallback_rejected"]
+    assert evidence["negative_pre_network_cases"] == 9
+
+
 # 已被上面行为用例覆盖的入口（相对 integrations/ 的路径）
 _COVERED = {
     "aidumem-inject.sh",
@@ -629,6 +639,7 @@ _COVERED = {
     "codex/aidumem-codex-ingest.sh",          # f0.5 补登记（db32044 引入时漏账）
     "claude-code/cc_memory_bridge.py",        # f0.8 ① CC 自带记忆桥（PostToolUse）
     "hermes-plugin/aidumem/__init__.py",
+    "pi/test/run-deployed-service-cli.py",  # Dedicated test identity, never .env.
 }
 
 _BACKUP = re.compile(r"\.bak(-|\.|$)|~$")

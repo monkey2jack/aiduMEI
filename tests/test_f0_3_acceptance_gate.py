@@ -75,7 +75,9 @@ def test_push_gate_requires_active_workflow_and_records_failures(shell, state, t
     evidence.mkdir()
     record = tmp_path / "record.json"
     env = {"PATH": os.environ["PATH"], "PY": str(recorder), "TOP": str(ROOT),
-           "GATE_TMP": str(evidence), "WF_STATE": state, "RECORD_FILE": str(record)}
+           "GATE_TMP": str(evidence), "WF_STATE": state, "RECORD_FILE": str(record),
+           "AIDUMEM_DATA_DIR": str(tmp_path / "data"),
+           "AIDUMEM_LOG_DIR": str(tmp_path / "logs")}
     result = subprocess.run([shell, "-c", 'set -e\nfail() { echo "$1"; exit 1; }\n' + body],
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == (0 if state == "active" else 1), result.stdout + result.stderr

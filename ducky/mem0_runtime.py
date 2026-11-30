@@ -571,6 +571,12 @@ def _rr_call_with_connection_retry(handler, cfg: dict, query: str, docs: list,
                                    top: int, timeout_s: float, telem: dict) -> list:
     """At most two attempts share the original call and request deadlines."""
     deadline = time.monotonic() + timeout_s
+    try:
+        from requests.exceptions import ConnectionError as RequestsConnectionError
+    except ImportError:
+        connection_errors = (ConnectionError,)
+    else:
+        connection_errors = (ConnectionError, RequestsConnectionError)
     backoff_s = 0.05
     for attempt in range(2):
         remaining = deadline - time.monotonic()
@@ -581,7 +587,7 @@ def _rr_call_with_connection_retry(handler, cfg: dict, query: str, docs: list,
         telem["attempts"] = attempt + 1
         try:
             return _rr_call_bounded(handler, call_cfg, query, docs, top, remaining)
-        except Exception as exc:
+        except connection_errors as exc:
             if attempt or not _is_retryable_rerank_connection(exc):
                 raise
             remaining = deadline - time.monotonic()
