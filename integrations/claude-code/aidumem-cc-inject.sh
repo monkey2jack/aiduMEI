@@ -197,6 +197,16 @@ _cwd="${_PARSED_IN%%$'\n'*}"
 PROMPT="${_PARSED_IN#*$'\n'}"
 [ "$PROMPT" = "$_PARSED_IN" ] && PROMPT=""
 [ -z "$PROMPT" ] && exit 0
+# Use the same idempotent session prefix as the ingest/distill hooks.
+_sid=$(AIDUMEI_HOOK_INPUT="$RAW_INPUT" AIDUMEI_HOOK_PREFIX="${AIDUMEI_CC_SESSION_PREFIX-cc-}" python3 -c '
+import json, os
+try:
+    d = json.loads(os.environ.get("AIDUMEI_HOOK_INPUT", ""))
+    sid = str(d.get("session_id") or "")[:256]
+    prefix = os.environ.get("AIDUMEI_HOOK_PREFIX", "cc-")
+    print((sid if sid.startswith(prefix) else prefix + sid) if sid else "")
+except (ValueError, TypeError, AttributeError):
+    pass' 2>/dev/null)
 # P0-1：会话目录不在写入白名单里时，读线只在身份显式配置时才读（兜底 default 不读）
 if [ -z "$_uid_explicit" ] && ! _dir_allowed "${_cwd:-$PWD}"; then
   exit 0
@@ -232,6 +242,7 @@ except Exception:
 # ── 2) 相关性检索（query 经环境变量传递，防注入）─────────────
 RECALL=$(AIDUMEI_HOOK_QUERY="$PROMPT" AIDUMEI_HOOK_TOKEN="$AIDUMEM_API_TOKEN" \
   AIDUMEI_HOOK_URL="$AIDUMEM_URL" AIDUMEI_HOOK_UID="$_uid" AIDUMEI_HOOK_BID="$_bid" \
+  AIDUMEI_HOOK_SESSION="$_sid" \
   python3 -c '
 import json, os, sys, urllib.request
 q = os.environ.get("AIDUMEI_HOOK_QUERY", "")
@@ -242,7 +253,8 @@ bid = os.environ.get("AIDUMEI_HOOK_BID", "default")
 if not q or not url:
     sys.exit()
 body = json.dumps({"query": q, "user_id": uid, "caller_user_id": uid,
-                   "bank_id": bid, "limit": 6}).encode()
+                   "bank_id": bid, "limit": 6,
+                   "session_id": os.environ.get("AIDUMEI_HOOK_SESSION", "")}).encode()
 headers = {"Content-Type": "application/json"}
 if tok:
     headers["Authorization"] = "Bearer " + tok
