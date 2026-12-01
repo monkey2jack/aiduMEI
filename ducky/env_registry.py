@@ -61,6 +61,8 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset((
     "AIDUMEI_ENGINE_MODE",
     # f0.7：自家内网/tailnet 模型机(vLLM 等)端点放行名单,逗号分隔主机名/IP
     "AIDUMEI_MODEL_ENDPOINT_ALLOW",
+    "AIDUMEI_GATE_BRANCH",  # scripts/push_gate.sh: delivery branch; default main.
+    "AIDUMEI_GATE_REMOTE",  # scripts/push_gate.sh: delivery remote; default origin.
     "AIDUMEI_GATE_EVIDENCE_DIR",
     "AIDUMEI_RERANK_RESCUE_THRESHOLD",
     "AIDUMEI_RERANK_MIN_RELEVANCE",

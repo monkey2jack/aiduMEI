@@ -4,6 +4,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 errors=0
 
+# The hosted CI checks product behavior; delivery also needs local private policy.
+# No environment variable changes the default full acceptance scope.
+acceptance_scope=full
+if [[ $# -eq 1 && "${1:-}" == "--product-only" ]]; then
+  acceptance_scope=product
+elif [[ $# -ne 0 ]]; then
+  printf 'Usage: %s [--product-only]\n' "$0" >&2
+  exit 2
+fi
+
 check() {
   local description="$1"
   shift
@@ -194,10 +204,17 @@ check "hard gate: pytest sentinel subset exits 0" bash -c '
 ' _ "${PY}"
 # v20.3.2 正式版（用户审计 C）：用例名说「exits 0」，判据原先只测 `test -x` —— 与 P2-16
 # 同型，同一个文件里。27 项全 PASS 有一项是这么 PASS 的。现在真跑。
+if [[ "${acceptance_scope}" == full ]]; then
 check "hard gate: push_gate exits 0" env AIDUMEM_PYTHON="${PY}" bash scripts/push_gate.sh
+fi
 
 if (( errors > 0 )); then
   printf '%d acceptance check(s) failed\n' "$errors" >&2
   exit 1
 fi
-printf 'All %s mechanical acceptance checks passed.\n' "${VER:-20.3.1}"
+if [[ "${acceptance_scope}" == product ]]; then
+  printf 'PRODUCT_ACCEPTANCE_PASS service_version=%s\n' "${VER:-unknown}"
+  printf 'DELIVERY_GATE_NOT_IN_SCOPE: full local acceptance and exact-source delivery gates remain required.\n'
+else
+  printf 'All %s mechanical acceptance checks passed.\n' "${VER:-20.3.1}"
+fi

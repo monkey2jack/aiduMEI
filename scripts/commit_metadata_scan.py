@@ -34,8 +34,10 @@ from pathlib import Path
 
 if __package__:
     from .release_scan import load_words, scan_bytes
+    from .delivery_scope import DeliveryScopeError, git_environment, live_remote_refs, resolve_public_identity_base
 else:
     from release_scan import load_words, scan_bytes
+    from delivery_scope import DeliveryScopeError, git_environment, live_remote_refs, resolve_public_identity_base
 
 
 class MetadataScanError(RuntimeError):
@@ -86,7 +88,7 @@ _ALLOW_ENTRY = re.compile(r"(\S(?:.*\S)?) <([^<>\s]+)>")
 
 def _git(repo: Path, *args: str, stdin: bytes | None = None) -> bytes:
     result = subprocess.run(
-        ["git", *args], cwd=repo, input=stdin, capture_output=True, check=False,
+        ["git", *args], cwd=repo, env=git_environment(), input=stdin, capture_output=True, check=False,
     )
     if result.returncode:
         raise MetadataScanError("Git 引用或提交元数据不可读取")
@@ -109,7 +111,7 @@ def _peeled_commit(repo: Path, rev: str) -> str | None:
     """rev 剥到提交；剥不到（指向 tree/blob 或对象不存在）返回 None。"""
     result = subprocess.run(
         ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
-        cwd=repo, capture_output=True, check=False,
+        cwd=repo, env=git_environment(), capture_output=True, check=False,
     )
     sha = result.stdout.decode("ascii", "replace").strip()
     return sha if result.returncode == 0 and _SHA.fullmatch(sha) else None
@@ -292,7 +294,7 @@ def scan_commit_metadata(
     repo: Path, base: str, head: str, words: list[str], *,
     tags: list[str] | tuple[str, ...] = (), tags_in_range: bool = False,
     require_allowlist: bool = False, allow: frozenset[Identity] = frozenset(),
-    allow_diverged_base: bool = False,
+    allow_diverged_base: bool = False, public_base: str | None = None,
 ) -> ScanCounts:
     """BASE..HEAD 的新提交 + 指定/落在新范围内的附注标签（tagger）。"""
     if not words:
@@ -300,7 +302,7 @@ def scan_commit_metadata(
     repo = repo.resolve()
     if subprocess.run(
         ["git", "merge-base", "--is-ancestor", base, head],
-        cwd=repo, capture_output=True, check=False,
+        cwd=repo, env=git_environment(), capture_output=True, check=False,
     ).returncode:
         if not allow_diverged_base:
             raise MetadataScanError("公开基线不是候选提交的祖先")
@@ -311,7 +313,10 @@ def scan_commit_metadata(
         if not _git(repo, "merge-base", base, head).strip():
             raise MetadataScanError("公开基线与候选没有共同来源")
 
-    policy = _Policy(words, _public_identities(repo, base), require_allowlist, allow)
+    identity_base = public_base or base
+    if public_base and not _git(repo, "merge-base", identity_base, head).strip():
+        raise MetadataScanError("Public identity source and candidate are unrelated")
+    policy = _Policy(words, _public_identities(repo, identity_base), require_allowlist, allow)
     counts = ScanCounts()
     new_commits = _commit_ids(repo, f"{base}..{head}")
     _scan_commits(repo, new_commits, counts, policy)
@@ -345,36 +350,35 @@ def scan_commit_metadata(
 def scan_pre_push(
     repo: Path, remote: str, ref_lines: list[str], words: list[str], *,
     require_allowlist: bool = False, allow: frozenset[Identity] = frozenset(),
+    public_base: str = "refs/remotes/upstream/main",
+    remote_location: str | None = None,
 ) -> ScanCounts:
-    """git pre-push 钩子的 stdin：每个被推送的引用都扫，分支与标签一个不跳。
+    """Scan every pushed ref against the actual destination's live objects.
 
-    每行 `<local ref> <local sha> <remote ref> <remote sha>`。附注标签扫 tagger，
-    新提交（远端跟踪引用与远端已有对象都够不着的）扫 author + committer。
-    删除引用不推送任何对象，只计数。
+    Destination history determines which objects are new. Only the separate
+    public baseline determines which exact identities are publicly established.
     """
     if not words:
-        raise MetadataScanError("全量词表为空")
+        raise MetadataScanError("Full wordlist is empty")
     if not remote or remote.startswith("-") or any(c in remote for c in "*?[\\"):
-        raise MetadataScanError("远端名无效")
+        raise MetadataScanError("Invalid configured remote")
     repo = repo.resolve()
     counts = ScanCounts()
-    known_remote: list[str] = []
     tips: list[str] = []
     taggers: list[Identity] = []
+    destinations: list[tuple[str, str]] = []
     for line in ref_lines:
         if not line.strip():
             continue
         parts = line.split()
         if len(parts) != 4:
-            raise MetadataScanError("pre-push 输入行无效")
-        _local_ref, local_sha, _remote_ref, remote_sha = parts
+            raise MetadataScanError("Invalid pre-push input")
+        _local_ref, local_sha, remote_ref, remote_sha = parts
         if not (_SHA.fullmatch(local_sha) and _SHA.fullmatch(remote_sha)):
-            raise MetadataScanError("pre-push 对象名无效")
+            raise MetadataScanError("Invalid pre-push object IDs")
+        _git(repo, "check-ref-format", remote_ref)
         counts.refs += 1
-        if not _ZERO_SHA.fullmatch(remote_sha):
-            remote_commit = _peeled_commit(repo, remote_sha)
-            if remote_commit:
-                known_remote.append(remote_commit)
+        destinations.append((remote_ref, remote_sha))
         if _ZERO_SHA.fullmatch(local_sha):
             continue
         chain, final_sha, final_type = _tag_chain(repo, local_sha)
@@ -382,13 +386,32 @@ def scan_pre_push(
         counts.tags += len(chain)
         if final_type == "commit":
             tips.append(final_sha)
-
-    exclude = [f"--remotes={remote}", *dict.fromkeys(known_remote)]
-    policy = _Policy(words, _public_identities(repo, *exclude),
+    if not tips and not taggers:
+        return counts  # Deletions transfer no object or new identity.
+    try:
+        actual_refs = live_remote_refs(repo, remote, remote_location)
+        identity_base = resolve_public_identity_base(repo, public_base)
+    except DeliveryScopeError as exc:
+        raise MetadataScanError("Actual destination is unverifiable") from exc
+    for ref, expected in destinations:
+        actual = actual_refs.get(ref)
+        if (_ZERO_SHA.fullmatch(expected) and actual is not None
+                or not _ZERO_SHA.fullmatch(expected) and actual != expected):
+            raise MetadataScanError("Destination changed since Git's push handshake")
+    exclude: list[str] = []
+    for sha in dict.fromkeys(actual_refs.values()):
+        commit = _peeled_commit(repo, sha)
+        if commit:
+            exclude.append(commit)
+    # Never inherit identities from private destination history, even though
+    # its already-existing objects correctly stay outside this delivery range.
+    policy = _Policy(words, _public_identities(repo, identity_base),
                      require_allowlist, allow)
     if tips:
-        _scan_commits(repo, _commit_ids(repo, *dict.fromkeys(tips), "--not", *exclude),
-                      counts, policy)
+        args = [*dict.fromkeys(tips)]
+        if exclude:
+            args.extend(["--not", *dict.fromkeys(exclude)])
+        _scan_commits(repo, _commit_ids(repo, *args), counts, policy)
     for identity in taggers:
         _count_identity(counts, policy, identity)
     return counts
@@ -398,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="upstream/main")
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--public-base", help="independent, verified public identity history")
+    parser.add_argument("--remote-location", help="actual location supplied by Git pre-push")
     parser.add_argument("--allow-diverged-base", action="store_true",
                         help="accept a related public sibling; still scan all BASE..HEAD commits")
     parser.add_argument("--tag", action="append", default=[],
@@ -417,13 +442,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.pre_push is not None:
             lines = sys.stdin.buffer.read().decode("utf-8").splitlines()
             counts = scan_pre_push(Path.cwd(), args.pre_push, lines, words,
-                                   require_allowlist=args.require_allowlist, allow=allow)
+                                   require_allowlist=args.require_allowlist, allow=allow,
+                                   public_base=args.public_base or "refs/remotes/upstream/main",
+                                   remote_location=args.remote_location)
         else:
+            public_base = (resolve_public_identity_base(Path.cwd(), args.public_base)
+                           if args.public_base else None)
             counts = scan_commit_metadata(
                 Path.cwd(), args.base, args.head, words, tags=args.tag,
                 tags_in_range=args.tags_in_range,
                 require_allowlist=args.require_allowlist, allow=allow,
-                allow_diverged_base=args.allow_diverged_base)
+                allow_diverged_base=args.allow_diverged_base,
+                public_base=public_base)
     except (MetadataScanError, OSError, UnicodeError, RuntimeError, ValueError):
         print("提交元数据扫描：不可核验，停推")
         return 2

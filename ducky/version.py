@@ -9,7 +9,7 @@ v20.4.1a 起不再双写（四方外审 Sonnet #4：version.py 曾长达 1693 �
 实际变成第二份变更日志，与 CHANGELOG 互为腐化源）。
 
 v0.9.1 (f0.9+ · 2026-11-22 · 正式适配 pi + 召回体验收敛)
-    当前维护树计数 (2026-11-30, 版本不变): 用例总数 4831 → 4956 (行为 4313 + 脚本/钩子 496 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
+    当前维护树计数 (2026-11-30, 版本不变): 用例总数 4831 → 5022 (行为 4356 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
     发布时收集数 4820 → 4831（本版 = 行为 4199 + 脚本/钩子 486 + 守卫 146；另有 23 项 pi Node 行为测试）。
     1. 正式适配 pi（第六个一等宿主）：integrations/pi/ 原生 index.ts 覆盖召回、持久写入、萃取与摘要再落库；真实 pi 1.6.0 双会话验收与 17 项 Node 行为测试通过。
     2. 持久 outbox、幂等回执、重试、held 留证、重启续传与工作区白名单；不读取项目 .env，不自动部署到当前 pi。
@@ -19,6 +19,7 @@ v0.9.1 (f0.9+ · 2026-11-22 · 正式适配 pi + 召回体验收敛)
     6. 测试语料 4820 → 4822：召回体验、rerank 拒判与融合分 verdict 共 4 个新增用例，README/CHANGELOG/version 计数同步。
     7. pi 完全适配（同版补丁）：memory_search/memory_remember 工具与可选 memory_forget；萃取节流按 retry_after_sec 重排；check 报告滞留旧任务；LLM 主备模型链；health 如实报告 native 无本地备胎索引。
     8. SERVICE_VERSION 0.9.1 / FULL_VERSION f0.9.1；公开 Tag 与 Release 只有 f0.9+，无额外后缀。
+    9. 同版维护：重排低分与向量、词面双重首位证据冲突时保留原复合分并标记 _rerank_evidence_conflict；保留真实低分，不调整部署阈值。
 
 v0.9.0 (f0.9 · 2026-11-19 · OpenChamber 正式适配 · 公开翻牌)
     用例总数 4818 → 4857（本版 = 行为 4225 + 脚本/钩子 486 + 守卫 146，pytest 收集实测；OpenChamber 适配器为纯 JS，20 项用例走 node --test）。

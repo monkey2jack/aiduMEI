@@ -28,11 +28,13 @@ from pathlib import Path
 import pytest
 
 from scripts import commit_metadata_scan as cms
+from scripts import delivery_scope as ds
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 CLEAN = ("monkey2jack", "monkey2jack" + "@users.noreply.github.com")
 WORD = "synthetic-private-fragment-7c41"
+LIVE_HELPER_KEYS = ("MIRASIM_GIT_SESSION", "MIRASIM_GIT_HELPER_URL", "MIRASIM_GIT_SHARED")
 # 扫描报告的原文字段：被拦要能分清「判了红」与「扫描器崩了」。
 FORBIDDEN_HIT = re.compile("禁止邮箱域=[1-9]")
 NOT_ALLOWLISTED_HIT = re.compile("白名单外身份=[1-9]")
@@ -91,7 +93,7 @@ exit "${STUB_GATE_EXIT:-0}"
 def _base_env(tmp_path: Path) -> dict[str, str]:
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith(("GIT_", "AIDUMEI_SCAN_", "AIDUMEI_IDENTITY_")):
+        if key.startswith(("GIT_", "AIDUMEI_SCAN_", "AIDUMEI_IDENTITY_")) or key in LIVE_HELPER_KEYS:
             env.pop(key)
     empty = tmp_path / "empty.gitconfig"
     empty.touch()
@@ -105,6 +107,12 @@ def _base_env(tmp_path: Path) -> dict[str, str]:
     env["AIDUMEM_PYTHON"] = sys.executable
     env["STUB_GATE_MARKER"] = str(tmp_path / "gate-ran.txt")
     return env
+
+
+def test_base_env_scrubs_live_helper_context(monkeypatch, tmp_path):
+    for key in LIVE_HELPER_KEYS:
+        monkeypatch.setenv(key, "synthetic-live-helper-context")
+    assert all(key not in _base_env(tmp_path) for key in LIVE_HELPER_KEYS)
 
 
 def _git(repo: Path, *args: str, env: dict[str, str], check: bool = True,
@@ -137,13 +145,18 @@ class Fixture:
             self.git("config", key, value)
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("commit_metadata_scan.py", "release_scan.py", "install-hooks.sh"):
+        for name in ("commit_metadata_scan.py", "release_scan.py", "delivery_scope.py", "install-hooks.sh"):
             shutil.copy2(SCRIPTS / name, scripts / name)
         (scripts / "push_gate.sh").write_text(_STUB_GATE, encoding="utf-8")
         (self.work / ".gitignore").write_text("scripts/\n", encoding="utf-8")
         self.git("remote", "add", "origin", str(self.remote))
         self.commit("baseline", CLEAN)
         self.git("push", "-q", "--no-verify", "origin", "main")
+        public = tmp_path / "public.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.remote), str(public)],
+                       env=self.env, check=True, capture_output=True)
+        self.git("remote", "add", "upstream", str(public))
+        self.git("update-ref", "refs/remotes/upstream/main", self.git("rev-parse", "HEAD").stdout.strip())
         if hook == "new":
             result = subprocess.run(["bash", "scripts/install-hooks.sh"], cwd=self.work,
                                     env=self.env, capture_output=True, text=True)
@@ -339,7 +352,7 @@ ZERO = "0" * 40
 
 
 def test_pre_push_excludes_commits_the_remote_already_has(repo: Fixture) -> None:
-    # A private identity that is already public on origin/main is history, not news.
+    # An identity already on the target is not newly delivered; it is not a public allowlist.
     repo.commit("old private", ("Synthetic Tagger", "tagger@192.0.2.10"))
     repo.git("push", "-q", "--no-verify", "origin", "main")
     old = repo.git("rev-parse", "HEAD").stdout.strip()
@@ -552,6 +565,197 @@ def test_push_gate_uses_tag_scan_and_allowlist_mode() -> None:
     call = call[:call.index("|| fail")]
     assert "--tags-in-range" in call and "--require-allowlist" in call
     assert subprocess.run(["bash", "-n", str(SCRIPTS / "push_gate.sh")]).returncode == 0
+
+
+def test_delivery_base_is_live_target_main_and_head_ancestor(repo: Fixture) -> None:
+    old = repo.git("rev-parse", "HEAD").stdout.strip()
+    repo.commit("new delivery", CLEAN)
+    proof = ds.resolve_delivery_base(repo.work, "origin", "main")
+    assert proof["sha"] == old
+    assert proof["tracking_ref"] == "refs/remotes/origin/main"
+    assert proof["head"] == repo.git("rev-parse", "HEAD").stdout.strip()
+
+
+def test_public_identity_source_uses_exact_live_ref(repo: Fixture) -> None:
+    public = repo.git("rev-parse", "HEAD").stdout.strip()
+    repo.commit("private local branch", CLEAN)
+    repo.git("branch", "upstream/main")
+    assert ds.resolve_public_identity_base(repo.work, "refs/remotes/upstream/main") == public
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_public_identity_base(repo.work, "upstream/main")
+
+
+def test_pre_push_rejects_forged_public_tracking_cache(repo: Fixture) -> None:
+    dirty = repo.commit("private identity", (WORD, "synthetic@users.noreply.github.com"))
+    repo.git("update-ref", "refs/remotes/upstream/main", dirty)
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", dirty, "refs/heads/new-branch", ZERO)
+        ], [WORD])
+
+
+def test_pre_push_rejects_unreachable_public_source(repo: Fixture) -> None:
+    new = repo.commit("candidate", CLEAN)
+    repo.git("remote", "set-url", "upstream", str(repo.tmp / "missing-public.git"))
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", new, "refs/heads/new-branch", ZERO)
+        ], [WORD])
+
+
+@pytest.mark.parametrize("branch", ["HEAD", "refs/heads/main", "--all"])
+def test_delivery_base_rejects_revision_shortcuts(repo: Fixture, branch: str) -> None:
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(repo.work, "origin", branch)
+
+
+def test_delivery_base_rejects_sha_shortcut(repo: Fixture) -> None:
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(repo.work, "origin", repo.git("rev-parse", "HEAD").stdout.strip())
+
+
+def test_delivery_base_rejects_tracking_cache_drift(repo: Fixture) -> None:
+    new = repo.commit("not on target", CLEAN)
+    repo.git("update-ref", "refs/remotes/origin/main", new)
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(repo.work, "origin", "main")
+
+
+def test_delivery_base_rejects_nonancestor_target(repo: Fixture) -> None:
+    repo.git("checkout", "-q", "--orphan", "unrelated")
+    repo.commit("different root", CLEAN)
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(repo.work, "origin", "main")
+
+
+def test_delivery_base_rejects_unreachable_push_location(repo: Fixture) -> None:
+    repo.git("remote", "set-url", "--push", "origin", str(repo.tmp / "missing.git"))
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(repo.work, "origin", "main")
+
+
+def test_private_delivery_history_does_not_supply_public_identities(repo: Fixture) -> None:
+    public = repo.git("rev-parse", "HEAD").stdout.strip()
+    private = (WORD, "synthetic@users.noreply.github.com")
+    delivery = repo.commit("already private", private)
+    repo.commit("new private identity reuse", private)
+    # The previous conflation would inherit this name from the delivery base.
+    assert not cms.scan_commit_metadata(repo.work, delivery, "HEAD", [WORD]).blocked
+    separated = cms.scan_commit_metadata(repo.work, delivery, "HEAD", [WORD],
+                                         public_base=public, require_allowlist=True)
+    assert separated.commits == 1 and separated.new_identity_word_hits == 2
+    assert separated.blocked
+
+
+def test_pre_push_new_branch_does_not_trust_unpublished_tracking_cache(repo: Fixture) -> None:
+    dirty = repo.commit("not actually remote", (WORD, "synthetic@users.noreply.github.com"))
+    repo.git("update-ref", "refs/remotes/origin/local-cache-only", dirty)
+    new = repo.commit("clean tip", CLEAN)
+    counts = cms.scan_pre_push(repo.work, "origin", [
+        _line("refs/heads/main", new, "refs/heads/new-branch", ZERO)
+    ], [WORD], require_allowlist=True)
+    assert counts.commits == 2 and counts.new_identity_word_hits == 2 and counts.blocked
+
+
+def test_pre_push_rejects_stale_handshake_sha(repo: Fixture) -> None:
+    new = repo.commit("candidate", CLEAN)
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", new, "refs/heads/main", new)
+        ], [WORD])
+
+
+def test_pre_push_rejects_network_failure(repo: Fixture) -> None:
+    new = repo.commit("candidate", CLEAN)
+    repo.git("remote", "set-url", "--push", "origin", str(repo.tmp / "missing.git"))
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", new, "refs/heads/new-branch", ZERO)
+        ], [WORD])
+
+
+def test_pre_push_rejects_missing_live_remote_objects(repo: Fixture) -> None:
+    writer = repo.tmp / "writer"
+    subprocess.run(["git", "clone", "-q", str(repo.remote), str(writer)],
+                   env=repo.env, check=True, capture_output=True)
+    _git(writer, "config", "commit.gpgsign", "false", env=repo.env)
+    _git(writer, "commit", "--allow-empty", "-qm", "remote only object",
+         env=repo.env, ident=CLEAN)
+    _git(writer, "push", "-q", "origin", "HEAD:refs/heads/remote-only",
+         env=repo.env)
+    new = repo.commit("candidate", CLEAN)
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", new, "refs/heads/new-branch", ZERO)
+        ], [WORD])
+
+
+def test_hook_scans_actual_pushurl_not_fetch_remote(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    actual = tmp_path / "actual-push.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(actual)],
+                   env=fx.env, check=True, capture_output=True)
+    fx.git("remote", "add", "actual", str(actual))
+    fx.git("push", "-q", "--no-verify", "actual", "main")
+    fx.commit("only on fetch server", ("Ops", "ops@build-01.internal"))
+    fx.git("push", "-q", "--no-verify", "origin", "main")
+    fx.commit("clean tip", CLEAN)
+    fx.git("remote", "set-url", "--push", "origin", str(actual))
+    result = fx.push("HEAD:refs/heads/new-branch")
+    assert result.returncode != 0 and FORBIDDEN_HIT.search(result.stdout)
+    absent = subprocess.run(["git", "--git-dir", str(actual), "show-ref", "--verify",
+                             "refs/heads/new-branch"], env=fx.env, capture_output=True)
+    assert absent.returncode != 0 and not fx.gate_ran
+    with pytest.raises(ds.DeliveryScopeError):
+        ds.resolve_delivery_base(fx.work, "origin", "main")
+
+
+def test_hook_rejects_unconfigured_actual_location(repo: Fixture) -> None:
+    new = repo.commit("candidate", CLEAN)
+    with pytest.raises(cms.MetadataScanError):
+        cms.scan_pre_push(repo.work, "origin", [
+            _line("refs/heads/main", new, "refs/heads/new-branch", ZERO)
+        ], [WORD], remote_location=str(repo.tmp / "different.git"))
+
+
+def test_hook_refuses_main_tip_different_from_checked_head(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    fx.git("checkout", "-q", "-b", "other")
+    fx.commit("other candidate", CLEAN)
+    fx.git("checkout", "-q", "main")
+    fx.commit("current candidate", CLEAN)
+    result = fx.push("other:refs/heads/main")
+    assert result.returncode != 0 and not fx.gate_ran
+    assert "differs from the candidate" in result.stdout
+
+
+def test_hook_refuses_protected_branch_deletion(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    result = fx.push(":refs/heads/main")
+    assert result.returncode != 0 and fx.remote_has("refs/heads/main")
+    assert not fx.gate_ran
+
+
+def test_install_check_rejects_nonexecutable_hook_and_repairs_it(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    hook = fx.work / ".git" / "hooks" / "pre-push"
+    hook.chmod(0o644)
+    assert _install(fx.work, fx.env, "--check").returncode != 0
+    assert _install(fx.work, fx.env).returncode == 0
+    assert os.access(hook, os.X_OK)
+    assert _install(fx.work, fx.env, "--check").returncode == 0
+
+
+def test_hook_binds_full_gate_to_actual_destination(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    fx.commit("candidate", CLEAN)
+    (fx.work / "scripts/push_gate.sh").write_text(
+        '#!/usr/bin/env bash\nprintf "%s:%s" "$AIDUMEI_GATE_REMOTE" "$AIDUMEI_GATE_BRANCH" > "$STUB_GATE_MARKER"\n',
+        encoding="utf-8",
+    )
+    result = fx.push("HEAD:refs/heads/master", AIDUMEI_GATE_REMOTE="wrong", AIDUMEI_GATE_BRANCH="wrong")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path(fx.env["STUB_GATE_MARKER"]).read_text() == "origin:master"
 
 
 _NESTED_REPO_GATE = '''#!/usr/bin/env bash

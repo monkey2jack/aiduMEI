@@ -12,6 +12,11 @@ import sys
 import tempfile
 import time
 
+if __package__:
+    from .delivery_scope import git_environment
+else:
+    from delivery_scope import git_environment
+
 
 REQUIRED_STEPS = {"tests": "tests.log", "static": "ruff.log", "compile": "compile.log",
                   "goldenset": "goldenset.log", "goldenset_native": "goldenset_native.log",
@@ -29,7 +34,7 @@ def _hash(path: Path) -> str:
 
 def _snapshot(repo: Path) -> dict:
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=repo)
+        return subprocess.check_output(["git", *args], cwd=repo, env=git_environment())
     files = git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")
     manifest = {}
     for raw in sorted(set(files) - {b""}):
@@ -106,7 +111,8 @@ def record_step(evidence: Path, name: str, exit_code: int, *, skipped: str = "")
 def run_step(repo: Path, evidence: Path, name: str, command: list[str]) -> int:
     """Execute a required stage and persist its real process exit code."""
     with (evidence / REQUIRED_STEPS[name]).open("xb") as stream:
-        result = subprocess.run(command, cwd=repo, stdout=stream, stderr=subprocess.STDOUT)
+        result = subprocess.run(command, cwd=repo, stdout=stream, stderr=subprocess.STDOUT,
+                                env=git_environment() if name == "tests" else None)
     record_step(evidence, name, result.returncode)
     return result.returncode
 

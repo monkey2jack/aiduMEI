@@ -160,6 +160,16 @@ def _fuse_ignition_scores(candidates_to_score: list) -> None:
                 item["metadata"]["is_ignited"] = True
 
 
+def _prepare_scoring_candidates(candidates_to_score: list) -> None:
+    """Capture dense evidence for this scoring pass before applying ignition."""
+    from ducky.recall_evidence import _DENSE_EVIDENCE_TOKEN
+
+    for item in candidates_to_score:
+        item["_recall_dense_score"] = item.get("score")
+        item["_recall_dense_token"] = _DENSE_EVIDENCE_TOKEN
+    _fuse_ignition_scores(candidates_to_score)
+
+
 def _rollup_enabled() -> bool:
     """v21.2 M7：episode rollup 开关。**默认关** —— 它依赖 M1 攒够轨迹数据
     才有意义，先让数据跑一段时间，观察 /evolve/report 的 episodes 维度再开。"""
@@ -312,7 +322,7 @@ def funnel_search(memory, query: str, user_id: str, limit: int = 10,
 
     # Stage 4: 统一 5 维打分与时效衰减（委托 scoring.py 单一真源）
     candidates_to_score = filtered_ignited + filtered_remaining
-    _fuse_ignition_scores(candidates_to_score)
+    _prepare_scoring_candidates(candidates_to_score)
 
     ranked_candidates = score_and_rank_candidates(
         query=query,

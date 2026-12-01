@@ -6,6 +6,23 @@
 set -e
 umask 077
 TOP=$(git rev-parse --show-toplevel)
+# Keep official Git config and helper context unexported, never in test children.
+LIVE_GIT_CONFIG_NAMES=()
+LIVE_GIT_CONFIG_VALUES=()
+while IFS= read -r git_config_var; do
+  case "$git_config_var" in
+    GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_*|GIT_CONFIG_VALUE_*|MIRASIM_GIT_SESSION|MIRASIM_GIT_HELPER_URL|MIRASIM_GIT_SHARED)
+      LIVE_GIT_CONFIG_NAMES+=("$git_config_var")
+      LIVE_GIT_CONFIG_VALUES+=("${!git_config_var}")
+      unset "$git_config_var" ;;
+  esac
+done < <(compgen -A variable)
+with_live_git_config() (
+  for ((i=0; i<${#LIVE_GIT_CONFIG_NAMES[@]}; i++)); do
+    export "${LIVE_GIT_CONFIG_NAMES[$i]}=${LIVE_GIT_CONFIG_VALUES[$i]}"
+  done
+  "$@"
+)
 GIT_LOCAL_VARS=$(git rev-parse --local-env-vars)
 while IFS= read -r git_local_var; do
   [[ -z "$git_local_var" ]] || unset "$git_local_var"
@@ -51,6 +68,10 @@ finish_gate() {
 }
 trap finish_gate EXIT
 "$PY" scripts/gate_receipt.py begin "$TOP" "$GATE_TMP"
+# Verify the actual destination before expensive tests; no SHA/HEAD override.
+DELIVERY_SHA=$(with_live_git_config "$PY" scripts/delivery_scope.py \
+  --remote "${AIDUMEI_GATE_REMOTE:-origin}" --branch "${AIDUMEI_GATE_BRANCH:-main}" \
+  --receipt "$GATE_TMP/delivery-scope.json") || fail "Delivery range is unverifiable"
 gate_step() {
   step_name=$1
   shift
@@ -126,17 +147,9 @@ AIDUMEI_SCAN_WORDLIST="$SCAN_WORDLIST" AIDUMEI_SCAN_PUBLIC_WORDLIST="$SCAN_PUBLI
   || fail "脱密关·面①未过：$(grep -E '^总计(基线继承公开标识|逐行复核公开标识|扫描覆盖跳过|硬敏感命中) =' "$GATE_TMP/tree-scan.log" | tr '\n' ' ')"
 echo "  ✅ 脱密关面①：$(grep -E '^总计(基线继承公开标识|逐行复核公开标识|扫描覆盖跳过|硬敏感命中) =' "$GATE_TMP/tree-scan.log" | tr '\n' ' ')（射程 ${#txt[@]}）"
 
-# 扫描范围：只扫本分支新增的提交信息，排除 merge 带来的上游提交
-# （上游提交已审核过，且可能含「脱敏收口」等动作描述被词表误伤）。
-# v22.1：「用户替代内部称呼」是脱敏动作描述，不是泄漏——但词表机械匹配。
-# 解法：扫描时排除 merge commit 的第二条 parent（上游分支）带来的提交。
-if git rev-parse -q --verify dudu/v22-dev >/dev/null 2>&1; then
-  git log --format='%B' upstream/main..HEAD --not dudu/v22-dev > "$GATE_TMP/messages.txt" 2>"$GATE_TMP/git-log.log" \
-    || fail "提交信息范围不可读取"
-else
-  git log --format='%B' upstream/main..HEAD > "$GATE_TMP/messages.txt" 2>"$GATE_TMP/git-log.log" \
-    || fail "提交信息范围不可读取"
-fi
+# Every message newly delivered to the verified target stays in scope.
+git log --format='%B' "$DELIVERY_SHA"..HEAD > "$GATE_TMP/messages.txt" 2>"$GATE_TMP/git-log.log" \
+  || fail "Commit message delivery range is unreadable"
 if [ -s "$GATE_TMP/messages.txt" ]; then
   AIDUMEI_SCAN_WORDLIST="$SCAN_WORDLIST" AIDUMEI_SCAN_PUBLIC_WORDLIST="$SCAN_PUBLIC_WORDLIST" \
     AIDUMEI_SCAN_REVIEWED_PUBLIC="$SCAN_REVIEWED_PUBLIC" \
@@ -151,7 +164,7 @@ fi
 # （额外项目身份用 AIDUMEI_IDENTITY_ALLOWLIST='Name <email>' 登记）。
 # 被推送的每个引用（含其它分支与任意标签）另由 pre-push 钩子逐个扫描。
 AIDUMEI_SCAN_WORDLIST="$SCAN_WORDLIST" \
-  gate_step metadata-scan "$PY" scripts/commit_metadata_scan.py --base upstream/main --head HEAD \
+  with_live_git_config gate_step metadata-scan "$PY" scripts/commit_metadata_scan.py --base "$DELIVERY_SHA" --public-base refs/remotes/upstream/main --head HEAD \
   --tags-in-range --require-allowlist --allow-diverged-base \
   || fail "脱密关·面②作者/提交者/标签 tagger 元数据未过（私有日志已保留）"
 echo "  ✅ 脱密关面②元数据：$(cat "$GATE_TMP/metadata-scan.log")"

@@ -57,6 +57,10 @@ def test_specific_unknown_attribute_is_checked_despite_high_rerank(channel):
     candidates = [{"id": "noise", "memory": "Birthday is in July", "_rerank_score": .99}]
     assert d.filter_evidence("出生时间精确几点？", candidates, "test-user-one", "default") == []
     assert d.telemetry()["stages"][-1]["dropped"] == 1
+    _, calls, _ = channel
+    instructions = calls[-1][2]["p0"]["instructions"]
+    assert "保留其中的疑问、否定或不确定语气" in instructions
+    assert "主体或限定不符仍为不支持" in instructions
 
 
 def test_quote_boilerplate_is_removed_without_bypassing_original_gate(channel, monkeypatch):

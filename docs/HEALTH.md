@@ -82,8 +82,27 @@ The public allow-list intentionally excludes deep diagnostics. With a valid API 
 | Gears | `probes.engine_gear`, `probes.llm_gear`, `probes.engine_mode_policy` | Active gear, breaker state, thresholds, cooldown, and policy-disabled legs. |
 | Capacity | `probes.facts_active_count`, `probes.facts_watermark_effective`, `probes.wal_total_bytes`, `probes.process_rss_mb`, `probes.process_max_rss_mb`, `probes.process_open_fds`, `probes.process_threads` | Fact size, WAL recovery pressure, and process resource pressure. |
 | Reliability | `probes.feature_failures*`, `degraded_details`, `warnings` | Explicit ledger of soft-failed memory work and next actions. |
+| LLM attempts | `probes.llm_channel` | Passive primary/fallback counts, reasons, durations and success rates for the last rolling hour; no model call is made by this probe. |
 | Security | `probes.injection_guard_mode`, `probes.auth_gate_enabled`, `probes.auth_api_token_set`, `probes.auth_ui_password` | Effective security mode. Credentials are never returned. |
 | Maintenance | `probes.core_memory_*`, `probes.core_replica_*`, `probes.schema_version*` | Stale core blocks, replica gaps, and on-disk schema version. |
+
+The LLM attempt window uses exact event timestamps and the interval
+`(window_start, window_end]`. A primary success rate below 50% with at least one
+sample adds `llm_primary_success_rate_low` to authenticated warnings. No samples
+means a null rate and no low-success warning. The timestamp ledger stores only
+stage, outcome, failure category and duration; it contains no prompts, responses,
+model names or credentials. Events older than eight days are pruned on the next
+ledger write; quiet ledgers are not rewritten by the health probe. The older hourly
+final-outcome ledger remains available to existing reports.
+
+`window_complete: false` means timestamp tracking has not covered the entire
+requested interval, including just after upgrading or returning from an older
+writer during rollback. Old hourly
+counts cannot be reconstructed as exact timestamps and are not silently mixed
+into rolling statistics. Use `tracking_since` to distinguish this warm-up period
+from a complete quiet hour. Missing or malformed timestamp history cannot report
+a complete window; repairing malformed events restarts the coverage interval.
+The public health view does not expose this ledger.
 
 ## Never treat as normal
 

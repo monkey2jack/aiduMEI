@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -150,6 +151,20 @@ def _count(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _event_timestamp(value) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:
+            pass
+    return None
+
+
+def _valid_attempt_event(event) -> bool:
+    return (isinstance(event, dict) and _event_timestamp(event.get("at")) is not None
+            and event.get("stage") in ATTEMPT_STAGES and event.get("outcome") in OUTCOME_KINDS)
+
+
 def _bump(hours: dict, key: str, origin: str, outcome: str) -> None:
     bucket = hours.get(key)
     if not isinstance(bucket, dict):
@@ -167,7 +182,14 @@ def _write_outcome_ledger(path: str, data: dict, ts: float) -> None:
         buckets = data.get(section)
         if isinstance(buckets, dict):
             data[section] = {k: v for k, v in buckets.items() if str(k) >= cutoff}
-    data["schema"] = 2 if "attempt_hours" in data else 1
+    events = data.get("attempt_events")
+    if isinstance(events, list):
+        if data.get("schema") != 3 or not all(_valid_attempt_event(event) for event in events):
+            data["attempt_tracking_since"] = ts
+        data["attempt_events"] = [event for event in events
+                                  if _valid_attempt_event(event)
+                                  and event["at"] > ts - _OUTCOME_KEEP_HOURS * 3600]
+    data["schema"] = 3 if "attempt_events" in data else (2 if "attempt_hours" in data else 1)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, sort_keys=True)
@@ -225,6 +247,15 @@ def record_llm_attempt(outcome: str, *, stage: str, duration_ms: int,
             elapsed = _count(duration_ms)
             counts["duration_ms_sum"] = _count(counts.get("duration_ms_sum")) + elapsed
             counts["duration_ms_max"] = max(_count(counts.get("duration_ms_max")), elapsed)
+            events = data.get("attempt_events")
+            if not isinstance(events, list):
+                events = data["attempt_events"] = []
+                data["attempt_tracking_since"] = ts
+            events.append({"at": ts, "stage": stage, "outcome": outcome,
+                           "reason": reason if outcome == "failed" else None,
+                           "duration_ms": elapsed})
+            since = _event_timestamp(data.get("attempt_tracking_since"))
+            data["attempt_tracking_since"] = min(since, ts) if since is not None else ts
             _write_outcome_ledger(path, data, ts)
     except (OSError, TypeError, ValueError) as exc:
         logger.debug("LLM 阶段记账跳过: %s", exc)
@@ -232,36 +263,46 @@ def record_llm_attempt(outcome: str, *, stage: str, duration_ms: int,
 
 def llm_attempt_window(hours: int = 1, *, now: Optional[float] = None,
                        path: Optional[str] = None) -> dict:
-    """UTC 小时桶汇总（含当前桶），不是严格滚动窗口；无样本的比率为 null。"""
+    """Exact (now - hours, now] attempt window; legacy hour buckets are not estimated."""
     ts = time.time() if now is None else now
+    window_hours = max(int(hours), 1)
+    start = ts - window_hours * 3600
     target = path or llm_outcomes_path()
     data = _read_outcome_ledger(target)
-    buckets = data.get("attempt_hours")
-    buckets = buckets if isinstance(buckets, dict) else {}
+    events = data.get("attempt_events")
+    valid_history = isinstance(events, list) and data.get("schema") == 3
+    events = events if isinstance(events, list) else []
     by_stage = {stage: {kind: 0 for kind in (*OUTCOME_KINDS, *ATTEMPT_REASONS,
                                             "duration_ms_sum", "duration_ms_max")}
                 for stage in ATTEMPT_STAGES}
-    for key in {_hour_key(ts - h * 3600) for h in range(max(int(hours), 1))}:
-        bucket = buckets.get(key)
-        if not isinstance(bucket, dict):
+    for event in events:
+        if not _valid_attempt_event(event):
+            valid_history = False
             continue
-        for stages in bucket.values():
-            if not isinstance(stages, dict):
-                continue
-            for stage, totals in by_stage.items():
-                counts = stages.get(stage)
-                if not isinstance(counts, dict):
-                    continue
-                for kind in totals:
-                    n = _count(counts.get(kind))
-                    totals[kind] = max(totals[kind], n) if kind == "duration_ms_max" else totals[kind] + n
+        at = event["at"]
+        stage, outcome = event.get("stage"), event.get("outcome")
+        if not start < at <= ts:
+            continue
+        totals = by_stage[stage]
+        totals[outcome] += 1
+        if outcome == "failed":
+            reason = event.get("reason")
+            totals[reason if reason in ATTEMPT_REASONS else "exception"] += 1
+        elapsed = _count(event.get("duration_ms"))
+        totals["duration_ms_sum"] += elapsed
+        totals["duration_ms_max"] = max(totals["duration_ms_max"], elapsed)
     for totals in by_stage.values():
         total = sum(totals[kind] for kind in OUTCOME_KINDS)
         totals["sample_size"] = total
         totals["success_rate"] = totals["ok"] / total if total else None
         totals["duration_ms_mean"] = round(totals["duration_ms_sum"] / total, 2) if total else None
-    return {"window_hours": max(int(hours), 1), "window_kind": "utc_hour_buckets",
-            "strict_rolling": False, "current_hour_utc": _hour_key(ts) + ":00:00Z",
+    since = _event_timestamp(data.get("attempt_tracking_since"))
+    return {"window_hours": window_hours, "window_kind": "rolling_timestamps",
+            "strict_rolling": True, "current_hour_utc": _hour_key(ts) + ":00:00Z",
+            "window_start": start, "window_end": ts, "window_boundary": "(start, end]",
+            "tracking_since": since,
+            "window_complete": (valid_history and since is not None and since <= start
+                                and window_hours <= _OUTCOME_KEEP_HOURS),
             "sample_size": sum(v["sample_size"] for v in by_stage.values()),
             "by_stage": by_stage, "ledger_present": os.path.exists(target)}
 

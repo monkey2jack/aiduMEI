@@ -218,11 +218,12 @@ def test_unsupported_thinking_option_is_reported_without_claiming_effect(gateway
     assert PRIVATE not in json.dumps(probe) and PRIVATE not in json.dumps(warnings)
 
 
-def test_no_samples_are_null_and_current_utc_bucket_is_not_a_rolling_hour(tmp_path):
+def test_no_samples_are_null_and_the_lower_rolling_boundary_is_exclusive(tmp_path):
     lc.record_llm_attempt("failed", stage="primary", reason="http_502", duration_ms=7, now=NOW - 3600)
     result = lc.llm_attempt_window(1, now=NOW)
-    assert result["sample_size"] == 0 and result["strict_rolling"] is False
-    assert result["window_kind"] == "utc_hour_buckets" and result["current_hour_utc"].endswith("Z")
+    assert result["sample_size"] == 0 and result["strict_rolling"] is True
+    assert result["window_kind"] == "rolling_timestamps" and result["window_complete"] is True
+    assert result["window_start"] == NOW - 3600 and result["window_end"] == NOW
     assert result["by_stage"]["primary"]["success_rate"] is None
     assert result["by_stage"]["primary"]["duration_ms_mean"] is None
     assert lc.llm_attempt_window(2, now=NOW)["sample_size"] == 1
@@ -240,7 +241,7 @@ def test_legacy_ledger_is_compatible_and_both_writers_preserve_other_sections(tm
     lc.record_llm_outcome("ok", origin="call_llm", now=NOW)
     lc.record_llm_attempt("ok", stage="fallback", duration_ms=23, now=NOW)
     data = json.loads(path.read_text())
-    assert data["schema"] == 2 and data["extension"] == "kept"
+    assert data["schema"] == 3 and data["extension"] == "kept"
     assert lc.llm_outcome_window(1, now=NOW)["ok"] == 3
     attempt = lc.llm_attempt_window(1, now=NOW)
     assert attempt["by_stage"]["primary"]["http_401"] == 1
@@ -259,6 +260,7 @@ def test_both_writers_prune_both_sections_after_eight_days(last_writer, tmp_path
     data = json.loads((tmp_path / lc.LLM_OUTCOMES_FILE).read_text())
     assert lc._hour_key(old) not in data["hours"]
     assert lc._hour_key(old) not in data["attempt_hours"]
+    assert all(event["at"] == NOW for event in data["attempt_events"])
 
 
 def test_cross_process_writers_do_not_erase_each_other(tmp_path):
@@ -303,10 +305,121 @@ def test_authorized_health_exposes_attempts_without_widening_public_view(monkeyp
     full = client.get("/health", headers={"Authorization": f"Bearer {token}"}).json()
     probe = full["probes"]["llm_channel"]
     assert probe["by_stage"]["primary"]["http_401"] == 1
-    assert probe["sample_size"] == 2 and probe["strict_rolling"] is False
+    assert probe["sample_size"] == 2 and probe["strict_rolling"] is True
     assert any("llm_primary_success_rate_low:" in note for note in full["warnings"])
     assert "llm_channel" not in full["degraded"]
     health_mod._PUBLIC_CACHE.update({"full": None, "ts": 0.0})
     public = client.get("/health").json()
     assert public == before
     assert "llm_channel" not in json.dumps(public) and "http_401" not in json.dumps(public)
+
+
+def test_rolling_hour_crosses_utc_hour_and_checks_subsecond_boundaries():
+    end = NOW - NOW % 3600 + 2.5
+    for at in (end - 3600 - 0.01, end - 3600, end - 3600 + 0.01, end - 3, end, end + 0.01):
+        lc.record_llm_attempt("ok", stage="primary", duration_ms=7, now=at)
+    result = lc.llm_attempt_window(1, now=end)
+    primary = result["by_stage"]["primary"]
+    assert result["strict_rolling"] is True and result["window_complete"] is True
+    assert result["window_boundary"] == "(start, end]"
+    assert primary["sample_size"] == primary["ok"] == 3
+    assert primary["duration_ms_sum"] == 21 and primary["duration_ms_mean"] == 7
+    assert lc.llm_attempt_window(1, now=end + 3600)["sample_size"] == 1
+
+
+def test_legacy_attempt_buckets_are_not_invented_as_timestamped_samples(tmp_path):
+    path = tmp_path / lc.LLM_OUTCOMES_FILE
+    path.write_text(json.dumps({"schema": 2, "attempt_hours": {
+        lc._hour_key(NOW): {"call_llm": {"primary": {"failed": 12, "http_401": 12}}}
+    }}))
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 0 and result["tracking_since"] is None
+    assert result["window_complete"] is False
+    assert result["by_stage"]["primary"]["success_rate"] is None
+    lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW)
+    lc.record_llm_outcome("ok", origin="mem0", now=NOW)
+    data = json.loads(path.read_text())
+    assert data["attempt_hours"][lc._hour_key(NOW)]["call_llm"]["primary"]["failed"] == 12
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 1 and result["by_stage"]["primary"]["success_rate"] == 1
+    assert result["window_complete"] is False
+
+
+def test_malformed_timestamped_samples_are_ignored_and_window_is_not_falsely_complete(tmp_path):
+    path = tmp_path / lc.LLM_OUTCOMES_FILE
+    base = {"stage": "primary", "outcome": "ok", "duration_ms": 2}
+    path.write_text(json.dumps({"schema": 3, "attempt_tracking_since": "untrusted",
+                               "attempt_events": [None, {}, *[
+                                   dict(base, at=at) for at in (None, True, "invalid", float("inf"), 10 ** 400)
+                               ], dict(base, at=NOW)]}))
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 1 and result["window_complete"] is False
+    lc.record_llm_outcome("ok", origin="mem0", now=NOW)
+    assert lc.llm_attempt_window(1, now=NOW)["sample_size"] == 1
+
+
+@pytest.mark.parametrize("container", [None, {}, "invalid"])
+def test_missing_or_bad_timestamp_container_cannot_report_complete_quiet_hour(container, tmp_path):
+    path = tmp_path / lc.LLM_OUTCOMES_FILE
+    data = {"schema": 3, "attempt_tracking_since": NOW - 7200}
+    if container is not None:
+        data["attempt_events"] = container
+    path.write_text(json.dumps(data))
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 0 and result["window_complete"] is False
+    lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW)
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 1 and result["tracking_since"] == NOW
+    assert result["window_complete"] is False
+
+
+@pytest.mark.parametrize("writer", ["final", "attempt"])
+def test_repairing_malformed_events_restarts_coverage(writer, tmp_path):
+    path = tmp_path / lc.LLM_OUTCOMES_FILE
+    path.write_text(json.dumps({"schema": 3, "attempt_tracking_since": NOW - 7200,
+                               "attempt_events": [{"at": NOW - 300, "stage": "invalid", "outcome": "ok"}]}))
+    assert lc.llm_attempt_window(1, now=NOW)["window_complete"] is False
+    if writer == "final":
+        lc.record_llm_outcome("ok", origin="mem0", now=NOW)
+    else:
+        lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW)
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["tracking_since"] == NOW and result["window_complete"] is False
+
+
+@pytest.mark.parametrize("successes,failures,expected_warning", [(0, 0, False), (1, 1, False), (1, 2, True)])
+def test_health_rolling_rate_threshold_and_no_sample_policy(monkeypatch, successes, failures, expected_warning):
+    monkeypatch.setattr(lc.time, "time", lambda: NOW)
+    monkeypatch.setattr(lc, "get_llm_config", lambda: {})
+    previous_hour = NOW - NOW % 3600 - 1
+    for outcome, count in (("ok", successes), ("failed", failures)):
+        for _ in range(count):
+            lc.record_llm_attempt(outcome, stage="primary", duration_ms=1, now=previous_hour)
+    warnings = []
+    probe = health_mod._llm_channel_probe(warnings)
+    assert probe["sample_size"] == successes + failures
+    assert bool(warnings) is expected_warning
+    assert all("rolling hour" in note for note in warnings)
+
+
+@pytest.mark.parametrize("writer", ["final", "attempt"])
+def test_returning_from_legacy_writer_cannot_hide_a_timestamp_gap(writer, tmp_path):
+    path = tmp_path / lc.LLM_OUTCOMES_FILE
+    lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW - 7200)
+    lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW - 300)
+    assert lc.llm_attempt_window(1, now=NOW)["window_complete"] is True
+    data = json.loads(path.read_text())
+    # The previous writer preserves unknown sections but writes schema 2 and
+    # updates only hourly counters, leaving a gap in the timestamped samples.
+    data["schema"] = 2
+    data["attempt_hours"][lc._hour_key(NOW)] = {"call_llm": {"primary": {"failed": 10}}}
+    path.write_text(json.dumps(data))
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["sample_size"] == 1 and result["window_complete"] is False
+    if writer == "final":
+        lc.record_llm_outcome("ok", origin="mem0", now=NOW)
+    else:
+        lc.record_llm_attempt("ok", stage="primary", duration_ms=3, now=NOW)
+    result = lc.llm_attempt_window(1, now=NOW)
+    assert result["tracking_since"] == NOW and result["window_complete"] is False
+    assert lc.llm_attempt_window(1, now=NOW + 3600)["window_complete"] is True

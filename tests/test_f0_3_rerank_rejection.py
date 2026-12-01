@@ -14,7 +14,7 @@ def relevance_defaults(monkeypatch):
 
 def test_low_relevance_is_removed_before_truncation_and_ignition(monkeypatch):
     import ducky.mem0_runtime as runtime
-    monkeypatch.setattr(runtime, "rerank", lambda *a, **k: [
+    monkeypatch.setattr("ducky.mem0_runtime.rerank", lambda *a, **k: [
         {"index": 0, "relevance_score": 0.0057},
         {"index": 1, "relevance_score": 0.9}])
     rows = [{"id": "noise", "score": 0.8, "_hybrid_score": 0.9, "_ignited": True},
@@ -22,6 +22,202 @@ def test_low_relevance_is_removed_before_truncation_and_ignition(monkeypatch):
     assert scoring._apply_rerank("known fact", rows, 1)
     assert [row["id"] for row in rows] == ["answer"]
     assert scoring.last_gate_telemetry()["rerank_relevance"]["dropped"] == 1
+
+    # Actual ignition must not manufacture the joint dense leader from lexical
+    # similarity. Pre-seeded snapshot values are overwritten for every row.
+    from ducky.recall_funnel import _apply_ignition, _prepare_scoring_candidates
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    query = "alpha bravo charlie delta"
+    def rerank(query, docs, top_n):
+        return [{"index": index, "relevance_score": 0.0057 if doc == query else 0.9}
+                for index, doc in enumerate(docs)]
+    monkeypatch.setattr(runtime, "rerank", rerank)
+    rows = [
+        {"id": "lexical", "memory": query, "score": 0.65, "_hybrid_score": 0.9,
+         "_recall_dense_score": 0.99},
+        {"id": "dense", "memory": query + " echo foxtrot golf hotel india juliet kilo lima",
+         "score": 0.84, "_hybrid_score": 0.8, "_recall_dense_score": 0.01},
+    ]
+    ignited, remaining, _ = _apply_ignition(query, rows, True)
+    assert [row["id"] for row in ignited] == ["lexical"]
+    _prepare_scoring_candidates(ignited + remaining)
+    assert [row["score"] for row in rows] == [0.86, 0.84]
+    assert [row["_recall_dense_score"] for row in rows] == [0.65, 0.84]
+    assert scoring._apply_rerank(query, rows, 2)
+    assert [row["id"] for row in rows] == ["dense"]
+    assert scoring.last_gate_telemetry()["rerank_relevance"]["conflicts"] == 0
+    assert all("_recall_dense_token" not in row and "_recall_dense_score" not in row
+               for row in ignited + remaining)
+
+    # Exercise the complete scoring path with its actual ranking/folding code.
+    import json
+    import ducky.decision as decision
+    monkeypatch.setattr(scoring, "get_batch_salience_records", lambda *a: {})
+    monkeypatch.setattr(scoring, "_load_type_map", lambda *a: {})
+    monkeypatch.setattr(scoring, "_load_epi_map", lambda *a: {})
+    monkeypatch.setattr(scoring, "_load_credit_map", lambda *a: {})
+    monkeypatch.setattr(decision, "filter_evidence", lambda query, rows, *a: rows)
+    for through_funnel in (False, True):
+        rows = [
+            {"id": "lexical", "memory": query, "score": 0.65,
+             "_recall_dense_score": 0.99, "_recall_dense_token": "stored"},
+            {"id": "dense", "memory": query + " echo foxtrot golf hotel india juliet kilo lima",
+             "score": 0.84, "_recall_dense_score": 0.01, "_recall_dense_token": "stored"},
+        ]
+        if through_funnel:
+            ignited, remaining, _ = _apply_ignition(query, rows, True)
+            _prepare_scoring_candidates(ignited + remaining)
+        final = scoring.score_and_rank_candidates(query, rows, limit=2)
+        assert [row["id"] for row in final] == ["dense"]
+        assert all("_recall_dense_token" not in row and "_recall_dense_score" not in row
+                   for row in final)
+        json.dumps(final)
+
+    # A higher configured floor also applies to the original dense score.
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.7")
+    rows = [{"id": "below-floor", "memory": query, "score": 0.65,
+             "_hybrid_score": 0.9, "_recall_dense_score": 0.99}]
+    ignited, remaining, _ = _apply_ignition(query, rows, True)
+    assert len(ignited) == 1
+    _prepare_scoring_candidates(ignited + remaining)
+    assert rows[0]["score"] == 0.86
+    assert rows[0]["_recall_dense_score"] == 0.65
+    assert scoring._apply_rerank(query, rows, 1)
+    assert rows == []
+
+    # Arbitrary/stored fields cannot spoof a pre-ignition dense score on the
+    # direct scorer path. All success/fallback paths also erase credentials.
+    rows = [{"memory": query, "score": 0.2, "_hybrid_score": 0.9,
+             "_recall_dense_score": 0.99, "_recall_dense_token": "stored"}]
+    assert scoring._apply_rerank(query, rows, 1)
+    assert rows == []
+    for result in ([], RuntimeError("synthetic reranker failure")):
+        def rerank(*args, **kwargs):
+            if isinstance(result, Exception):
+                raise result
+            return result
+        monkeypatch.setattr(runtime, "rerank", rerank)
+        rows = [{"memory": query, "score": 0.65, "_hybrid_score": 0.9}]
+        _prepare_scoring_candidates(rows)
+        assert not scoring._apply_rerank(query, rows, 1)
+        assert "_recall_dense_token" not in rows[0]
+        assert "_recall_dense_score" not in rows[0]
+        json.dumps(rows)
+
+
+def test_corroborated_dense_and_lexical_leader_survives_rerank_conflict(monkeypatch):
+    import ducky.mem0_runtime as runtime
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    monkeypatch.setenv("AIDUMEI_RERANK_MIN_RELEVANCE", "0.3")
+    query = "alpha bravo charlie delta echo foxtrot golf hotel"
+    target = "alpha bravo charlie delta: 60 percent"
+    assert scoring.calc_token_overlap_score(query, target) == 0.5
+    monkeypatch.setattr(runtime, "rerank", lambda *a, **k: [
+        {"index": 0, "relevance_score": 0.0057},
+        {"index": 1, "relevance_score": 0.0057},
+        {"index": 2, "relevance_score": 0.9}])
+    rows = [
+        {"id": "target", "memory": target, "score": 0.84, "_hybrid_score": 0.8},
+        {"id": "noise", "memory": "unrelated blank output", "score": 0.5, "_hybrid_score": 0.7},
+        {"id": "supported", "memory": "alpha bravo charlie", "score": 0.6, "_hybrid_score": 0.6},
+    ]
+    assert scoring._apply_rerank(query, rows, 3)
+    assert [row["id"] for row in rows] == ["target", "supported"]
+    assert rows[0]["_hybrid_score"] == 0.8
+    assert rows[0]["_rerank_score"] == 0.0057
+    assert rows[0]["_rerank_evidence_conflict"] is True
+    assert rows[1]["_hybrid_score"] == round(0.6 * (1-scoring.RERANK_WEIGHT) + 0.9*scoring.RERANK_WEIGHT, 4)
+    gate = scoring.last_gate_telemetry()["rerank_relevance"]
+    assert gate["conflicts"] == 1 and gate["dropped"] == 1
+
+
+@pytest.mark.parametrize("raw,overlap,shared,accepted", [
+    (0.84, 0.5, 4, True), (0.46, 0.5, 4, True),
+    (0.4599, 0.5, 4, False), (0.84, 0.4999, 4, False),
+    (0.84, 1.0, 1, False), (0.84, 0.5, 3, False),
+    (True, 0.5, 4, False), (float("nan"), 0.5, 4, False),
+    (float("inf"), 0.5, 4, False), (1.1, 0.5, 4, False),
+    (None, 0.5, 4, False), ("0.84", 0.5, 4, False),
+])
+def test_rerank_conflict_requires_independent_finite_evidence(monkeypatch, raw, overlap, shared, accepted):
+    from ducky.recall_evidence import _DENSE_EVIDENCE_TOKEN, rerank_evidence_conflict
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    assert bool(rerank_evidence_conflict({"score": raw}, overlap=overlap, shared_tokens=shared)) is accepted
+    assert bool(rerank_evidence_conflict(
+        {"score": 0.99, "_recall_dense_score": raw, "_recall_dense_token": _DENSE_EVIDENCE_TOKEN},
+        overlap=overlap, shared_tokens=shared)) is accepted
+    assert bool(rerank_evidence_conflict(
+        {"score": raw, "_recall_dense_score": 0.99, "_recall_dense_token": object()},
+        overlap=overlap, shared_tokens=shared)) is accepted
+    monkeypatch.delenv("AIDUMEI_RECALL_VERDICT_THRESHOLD")
+    assert not rerank_evidence_conflict({"score": raw}, overlap=overlap, shared_tokens=shared)
+
+
+@pytest.mark.parametrize("lexical_leader,dense_leader", [(False, True), (True, False), (False, False)])
+def test_only_joint_pool_leader_can_conflict(monkeypatch, lexical_leader, dense_leader):
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    rows = [
+        {"memory": "alpha beta gamma delta", "score": 0.8},
+        {"memory": "alpha beta" if lexical_leader else "alpha beta gamma delta epsilon",
+         "score": 0.7 if dense_leader else 0.9}]
+    assert scoring._rerank_conflicts("alpha beta gamma delta epsilon zeta", rows, {0: 0.01}) == set()
+
+
+def test_positive_rerank_is_blended_and_stale_conflict_is_cleared(monkeypatch):
+    import ducky.mem0_runtime as runtime
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    monkeypatch.setattr(runtime, "rerank", lambda *a, **k: [{"index": 0, "relevance_score": 0.9}])
+    rows = [{"memory": "alpha beta gamma delta", "score": 0.8, "_hybrid_score": 0.6,
+             "_rerank_evidence_conflict": True}]
+    assert scoring._apply_rerank("alpha beta gamma delta", rows, 1)
+    assert "_rerank_evidence_conflict" not in rows[0]
+    assert rows[0]["_hybrid_score"] == round(0.6*(1-scoring.RERANK_WEIGHT) + 0.9*scoring.RERANK_WEIGHT, 4)
+    assert scoring.last_gate_telemetry()["rerank_relevance"]["conflicts"] == 0
+
+
+def test_conflicts_cannot_exempt_unscored_or_high_rerank_rows():
+    rows = [{"id": "low"}, {"id": "high"}, {"id": "unknown"}]
+    kept, info = filter_rerank_relevance(rows, {0: 0.01, 1: 0.9}, {0, 1, 2, 99})
+    assert kept == rows
+    assert info["conflicts"] == 1 and info["unscored"] == 1
+
+
+@pytest.mark.parametrize("overlap,expected", [(True, "found"), (False, "not_found")])
+def test_http_conflict_evidence_preserves_target_without_rescuing_noise(monkeypatch, overlap, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ducky.hot import search as route
+    from ducky import mem0_runtime as runtime, memory_workspace as workspace
+    monkeypatch.setenv("AIDUMEM_RECALL_SCORE_FLOOR", "0.46")
+    monkeypatch.setenv("AIDUMEI_RECALL_VERDICT_THRESHOLD", "0.46")
+    monkeypatch.setenv("AIDUMEI_RERANK_MIN_RELEVANCE", "0.3")
+    monkeypatch.setattr(route, "get_memory", lambda: object())
+    monkeypatch.setattr(route, "ensure_bank_registered", lambda *a, **k: None)
+    monkeypatch.setattr(route, "boost_salience_for_results", lambda *a, **k: None)
+    monkeypatch.setattr(route, "_annotate_memory_types", lambda *a, **k: None)
+    monkeypatch.setattr(route, "_verbatim_hits", lambda *a, **k: [])
+    monkeypatch.setattr(workspace, "ws_lookup", lambda *a, **k: [])
+    monkeypatch.setattr(workspace, "ws_feed_from_results", lambda *a, **k: None)
+    def rerank(query, docs, top_n):
+        runtime.restore_rerank_telemetry({"status": "ok", "latency_ms": 1})
+        return [{"index": i, "relevance_score": 0.0057} for i in range(len(docs))]
+    monkeypatch.setattr(runtime, "rerank", rerank)
+    def hybrid(mem, query, uid, limit, **kwargs):
+        rows = [{"id": "target", "memory": "alpha bravo charlie delta: 60 percent" if overlap else "unrelated",
+                 "score": 0.84, "_hybrid_score": 0.7, "_rerank_evidence_conflict": True}]
+        scoring._apply_rerank(query, rows, limit)
+        return rows
+    monkeypatch.setattr(route, "lazy_import_hybrid", lambda: hybrid)
+    app = FastAPI()
+    route.register_search_routes(app)
+    body = TestClient(app).post("/search", json={"query": "alpha bravo charlie delta echo foxtrot golf hotel",
+                                               "user_id": "alice", "limit": 3}).json()
+    assert body["recall_verdict"] == expected
+    assert len(body["results"]) == int(overlap)
+    assert body["_gate"]["rerank_relevance"]["conflicts"] == int(overlap)
+    if overlap:
+        assert body["results"][0]["_rerank_score"] == 0.0057
+        assert body["results"][0]["_rerank_evidence_conflict"] is True
 
 
 @pytest.mark.parametrize("value", [None, True, "0.0", float("nan"), float("inf"), -0.1, 1.1])

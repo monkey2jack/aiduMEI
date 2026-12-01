@@ -926,6 +926,26 @@ def mmr_select(scored: List[dict], limit: int,
     return chosen
 
 
+def _rerank_conflicts(query: str, scored: List[dict], scores: dict) -> set[int]:
+    """Identify query-local disagreements, never trust stored conflict flags."""
+    from ducky.recall_evidence import dense_evidence_score, rerank_evidence_conflict, rerank_min_relevance
+    tokens = _overlap_tokens(query)
+    shared = [sum(token in _candidate_content_text(item).lower() for token in tokens)
+              for item in scored]
+    best_lexical = max(shared, default=0)
+    best_vector = max((finite_or(dense_evidence_score(item)) for item in scored), default=0.0)
+    conflicts = set()
+    minimum = rerank_min_relevance()
+    for idx, value in scores.items():
+        if (value >= minimum or shared[idx] < best_lexical
+                or finite_or(dense_evidence_score(scored[idx])) < best_vector):
+            continue
+        overlap = shared[idx] / len(tokens) if tokens else 0.0
+        if rerank_evidence_conflict(scored[idx], overlap=overlap, shared_tokens=shared[idx]):
+            conflicts.add(idx)
+    return conflicts
+
+
 def _apply_rerank(query: str, scored: List[dict], limit: int) -> bool:
     """Rerank 重排序与透明探针回写；返回重排是否实际生效（原地改 scored）。
 
@@ -934,10 +954,12 @@ def _apply_rerank(query: str, scored: List[dict], limit: int) -> bool:
     """
     t_rr_start = time.time()
     rerank_applied = False
+    original_items = tuple(scored)
     # Scores from another query (or stored payload) are not current evidence.
     for item in scored:
         item.pop("_rerank_score", None)
         item.pop("_rerank_original_verified", None)
+        item.pop("_rerank_evidence_conflict", None)
     try:
         from ducky.mem0_runtime import rerank as do_rerank, rerank_limits
         # f0.8+ C：只送原分数最高的 max_docs 条（耗时随条数线性涨）。按原分数
@@ -954,9 +976,18 @@ def _apply_rerank(query: str, scored: List[dict], limit: int) -> bool:
             from ducky.recall_evidence import valid_rerank_scores, filter_rerank_relevance
             local = valid_rerank_scores(rr, len(sent))
             scores = {sent[j]: v for j, v in local.items()}
+            # A conflict is uncertainty, not positive rerank evidence. Keep
+            # the pre-rerank score only for corroborating dense+lexical hits;
+            # retain the real low score and expose the disagreement. Every
+            # other scored candidate, including high lexical/high rerank hits,
+            # still uses the normal blend and rejection threshold.
+            conflicts = _rerank_conflicts(query, scored, scores)
             for idx, rr_score in scores.items():
                 old = scored[idx].get("_hybrid_score", 0) or 0
-                scored[idx]["_hybrid_score"] = round(old * (1 - RERANK_WEIGHT) + rr_score * RERANK_WEIGHT, 4)
+                if idx in conflicts:
+                    scored[idx]["_rerank_evidence_conflict"] = True
+                else:
+                    scored[idx]["_hybrid_score"] = round(old * (1 - RERANK_WEIGHT) + rr_score * RERANK_WEIGHT, 4)
                 scored[idx]["_rerank_score"] = round(rr_score, 4)
             if scores and tail:
                 # 没送审的尾部（原分数本就更低）按「不比送审里最弱的那条更相关」
@@ -966,13 +997,18 @@ def _apply_rerank(query: str, scored: List[dict], limit: int) -> bool:
                     old = scored[idx].get("_hybrid_score", 0) or 0
                     scored[idx]["_hybrid_score"] = round(old * (1 - RERANK_WEIGHT) + floor_rr * RERANK_WEIGHT, 4)
             rerank_applied = bool(scores)
-            scored[:], gate = filter_rerank_relevance(scored, scores)
+            scored[:], gate = filter_rerank_relevance(scored, scores, conflicts)
             _set_gate_telemetry(rerank_relevance=gate)
             rr_elapsed = round((time.time() - t_rr_start) * 1000, 1)
             logger.debug("🎯 [Scoring] rerank ok: %d docs -> top %d in %sms", len(docs), len(rr), rr_elapsed)
     except Exception as e:
         feature_failed("rerank", e)
         logger.debug("Rerank 降级: %s", e)
+    finally:
+        # Keep process-local credentials out of responses, including fallbacks.
+        for item in original_items:
+            item.pop("_recall_dense_score", None)
+            item.pop("_recall_dense_token", None)
 
     try:
         from ducky.mem0_runtime import last_rerank_telemetry

@@ -382,12 +382,13 @@ def _llm_channel_probe(warnings: list) -> dict:
         primary = probe["by_stage"]["primary"]
         if primary["sample_size"] and primary["success_rate"] < 0.5:
             warnings.append(
-                "llm_primary_success_rate_low: current UTC hour bucket (not a strict rolling hour); "
+                "llm_primary_success_rate_low: observed attempts in the last rolling hour; "
                 f"{primary['ok']}/{primary['sample_size']} primary attempts succeeded (<50%).")
         return probe
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return {"error": type(exc).__name__, "window_hours": 1,
-                "window_kind": "utc_hour_buckets", "strict_rolling": False,
+                "window_kind": "rolling_timestamps", "strict_rolling": True,
+                "window_complete": False,
                 "sample_size": None, "by_stage": None}
 
 
