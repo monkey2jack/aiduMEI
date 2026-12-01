@@ -474,6 +474,20 @@ def _cached_search(req, uid, bank_id, limit, started_at):
     return key, cached
 
 
+def _compatible_hybrid_kwargs(hybrid, hybrid_kwargs):
+    """Keep older in-process adapters compatible with provenance filtering."""
+    try:
+        import inspect
+        signature = inspect.signature(hybrid)
+        if "include_test" not in signature.parameters and not any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in signature.parameters.values()):
+            hybrid_kwargs.pop("include_test")
+    except (TypeError, ValueError):
+        hybrid_kwargs.pop("include_test", None)
+    return hybrid_kwargs
+
+
 def register_search_routes(app: FastAPI) -> None:
 
     @app.post("/search", response_model=SearchResponse)
@@ -570,17 +584,7 @@ def register_search_routes(app: FastAPI) -> None:
                     "bank_id": bank_id, "session_id": _req_session_id(req),
                     "include_test": req.include_test,
                 }
-                # Keep compatibility with older in-process adapters while
-                # passing provenance controls to the current implementation.
-                try:
-                    import inspect
-                    signature = inspect.signature(hybrid)
-                    if "include_test" not in signature.parameters and not any(
-                            param.kind is inspect.Parameter.VAR_KEYWORD
-                            for param in signature.parameters.values()):
-                        hybrid_kwargs.pop("include_test")
-                except (TypeError, ValueError):
-                    hybrid_kwargs.pop("include_test", None)
+                _compatible_hybrid_kwargs(hybrid, hybrid_kwargs)
                 results = hybrid(mem, req.query, uid, effective_limit, **hybrid_kwargs)
                 logger.info("🔍 hybrid 召回: query_len=%d query_fp=%s user_id=%s bank_id=%s → %d 条", len(req.query), _query_fingerprint(req.query), _normalize_user_id(req.user_id), req.bank_id, len(results))
             except Exception as e:
