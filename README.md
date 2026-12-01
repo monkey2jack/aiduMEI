@@ -8,7 +8,7 @@
 
 aiduMEI 是一个**单机自托管**的长期记忆服务（Python / FastAPI，MIT 许可）。它在你自己的机器上运行，通过钩子或原生扩展接到 Claude Code、Codex CLI、Hermes、**DeepSeek Harness**、**OpenChamber**、**pi** 等 AI 宿主：每轮对话前把相关记忆注入给模型，每轮对话后把这一轮存下来，会话结束时提炼一条「这一程」的精华。宿主管短期对话，aiduMEI 管长期记忆；数据全部落在本机数据目录，可备份、可删除、可恢复。
 
-> **当前公开版本 f0.9+：正式适配 pi + 召回体验收敛。** 包版本 `0.9.1`，2026-11-22。[下载 Release](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9%2B)。逐版本历史见 [CHANGELOG](CHANGELOG.md)。
+> **当前公开版本 f0.9+。** 正式适配 pi + 召回体验收敛。 包版本 `0.9.1`，2026-11-22。[下载 Release](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9%2B)。逐版本历史见 [CHANGELOG](CHANGELOG.md)。
 >
 > f0.9+ = 代码 **f0.9.1**（f0.9 之上：**新增 pi 原生扩展 + verbatim 召回门控与 rerank 拒判收敛**——pi 覆盖召回注入、持久写入、会话萃取与摘要落库；fresh rerank verdict 改用融合分；新增 recall_policy 列与召回排除溯源；测试语料 4820 → 4822）。pi 用户接入指南见 [integrations/pi/README.md](integrations/pi/README.md)。上一个公开版本 [f0.9](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9)（包 `0.9.0`，2026-11-19）。
 >

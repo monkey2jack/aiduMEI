@@ -8,7 +8,7 @@
 
 aiduMEI is a **single-machine self-hosted** long-term memory service (Python / FastAPI, MIT licence). It runs on your own machine and hooks into AI hosts such as Claude Code, Codex CLI, Hermes, **DeepSeek Harness**, **OpenChamber** and **pi** through hooks or native extensions: before each turn it injects relevant memories into the model, after each turn it stores that turn, and when a session ends it distils one summary of "what this session was about". The host keeps short-term conversation state; aiduMEI keeps long-term memory. All data lives in a local data directory and can be backed up, deleted and restored.
 
-> The current public release is **f0.9+: official Pi support + recall quality convergence** (package `0.9.1`, 2026-11-22). [Download the Release](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9%2B). Version-by-version history is in the [CHANGELOG](CHANGELOG.md).
+> The current public release is **f0.9+**: official Pi support + recall quality convergence (package `0.9.1`, 2026-11-22). [Download the Release](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9%2B). Version-by-version history is in the [CHANGELOG](CHANGELOG.md).
 >
 > f0.9+ = code **f0.9.1** (on top of f0.9: **native Pi integration + verbatim recall gating and rerank rejection convergence** — Pi covers recall injection, durable ingestion, session distillation and summary persistence; fresh-rerank verdicts use fused relevance; new recall_policy provenance column; test corpus 4820 → 4822). Pi users: see [integrations/pi/README.md](integrations/pi/README.md). Previous public release: [f0.9](https://github.com/monkey2jack/aiduMEI/releases/tag/f0.9) (package `0.9.0`, 2026-11-19).
 >
