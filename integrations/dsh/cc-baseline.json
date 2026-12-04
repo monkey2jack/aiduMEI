@@ -17,7 +17,7 @@
     "scripts/connect_host.py": "b020ca1f02f95fe8f55c922cd6e6cb1f8a2c7e474fc48efd25eebd6799f59bbd"
   },
   "additive_sha256": {
-    "integrations/claude-code/aidumem-cc-inject.sh": "4de0cb74734f27436928b5176ff79240b93b2f7cd3c5a4fce42a88ee7ae7e24f",
+    "integrations/claude-code/aidumem-cc-inject.sh": "03c712d84245f010f82e03ee6ff70f704860db7d0cfbf7767acc7cc543243765",
     "mcp_server.py": "d6cd7e392412d26c517336272711a38d37b6b41b7cc93f5dbfb456701f458235"
   }
 }

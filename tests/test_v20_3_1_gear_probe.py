@@ -5,14 +5,14 @@
 主动探测只在启动后跑一次就永久停摆。Release Notes 宣称的
 "no longer traffic-dependent" 在启动 30 秒后作废。
 
-本文件全部是**行为测试**：注入短 interval + 计数替身，断言探针在多个
-间隔内被真实调用多次。旧版那种「断言源码里有 `ensure_half_open_probe_daemon`
+本文件全部是**行为测试**：驱动已调度的 Timer 回调，断言每轮均实际探测两条腿，
+另用真实定时器核验单活。旧版那种「断言源码里有 `ensure_half_open_probe_daemon`
 这个字符串」的用例（test_first_run_experience.py:476 附近）抓不住这个病——
 符号在 ≠ 机制跑。判据落在进程行为上，不落在源码文本上（Qwen 方法论）。
 """
 
 import threading
-import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,41 +71,43 @@ def probe_rig(monkeypatch, tmp_path):
     gear._PROBE_TIMER = None
 
 
-def test_probe_rearms_after_first_fire(probe_rig):
-    """核心判据：第一次触发之后，探针必须再次被调度（≥3 次）。
+@pytest.fixture()
+def queued_timers(probe_rig, monkeypatch):
+    """Hold started probe timers until the test advances their real callbacks."""
+    pending = []
 
-    旧版在这里必然失败：第一次 fire 后 `_PROBE_TIMER` 非空，
-    重排恒 no-op，第二个间隔内 embed 计数停在 1。
-    """
+    class QueuedTimer(threading.Timer):
+        def start(self):
+            pending.append(self)
+
+    monkeypatch.setattr(gear, "threading", SimpleNamespace(Timer=QueuedTimer))
+    monkeypatch.setattr(gear, "_PROBE_TIMER", None)
+    monkeypatch.setattr(gear, "_PROBE_INTERVAL", 0)
+    return pending
+
+
+def test_probe_rearms_after_first_fire(probe_rig, queued_timers):
     calls, recorded = probe_rig
     gear.ensure_half_open_probe_daemon()
-    deadline = time.time() + 1.0
-    while time.time() < deadline and calls["embed"] < 4:
-        time.sleep(0.02)
-    assert calls["embed"] >= 3, (
-        f"探针在 20 个间隔窗口内只被调用 {calls['embed']} 次 —— "
-        "一次性定时器的病没修干净：第一次 fire 后没有重挂"
-    )
-    assert calls["llm"] >= 3, (
-        f"LLM 腿探针只被调用 {calls['llm']} 次 —— ensure 的 docstring 写着 "
-        "'for all gear states'，但探测覆盖面没扩到 LLM 腿"
-    )
+
+    for tick in range(1, 4):
+        assert len(queued_timers) == 1, f"expected one scheduled probe for tick {tick}"
+        timer = queued_timers.pop()
+        assert gear._PROBE_TIMER is timer
+        timer.run()
+        assert calls == {"embed": tick, "llm": tick}
+        assert recorded == {"embed_success": tick, "llm_success": tick}
+    assert len(queued_timers) == 1, "the last completed probe did not rearm"
 
 
-def test_probe_timer_reference_cleared_after_fire(probe_rig):
-    """fire 后的 Timer 引用必须被清掉（这是重挂能发生的前提）。"""
+def test_probe_timer_reference_cleared_after_fire(queued_timers):
     gear.ensure_half_open_probe_daemon()
-    first = gear._PROBE_TIMER
-    assert first is not None and first.is_alive()
-    deadline = time.time() + 1.0
-    # 等第一个 tick 完成，引用要么已清（重排前）要么已换成新 Timer
-    while time.time() < deadline:
-        if gear._PROBE_TIMER is not first:
-            break
-        time.sleep(0.02)
-    assert gear._PROBE_TIMER is not first, (
-        "fire 完毕后 _PROBE_TIMER 仍指向旧 Timer 对象 —— 门卫会永远挡住重排"
-    )
+    first, = queued_timers
+    assert gear._PROBE_TIMER is first
+    queued_timers.pop().run()
+    following, = queued_timers
+    assert gear._PROBE_TIMER is following
+    assert following is not first
 
 
 def test_probe_schedules_single_active_timer(probe_rig):
