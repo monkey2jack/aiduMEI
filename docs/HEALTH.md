@@ -19,10 +19,10 @@ These are aggregate observations over 24 hours, not per-turn delivery guarantees
 |---|---|---|---|
 | `/livez` | O(1): uptime + version only; no disk, DB, or singleton access | Public | Liveness for load balancers / orchestrators — if the process answers, it is alive. |
 | `/readyz` | O(ms): four cheap local checks (`facts_db`, `text_fts_db`, `data_dir_writable`, `schema_version`); 503 + `failed` list when any fails | Public (names and booleans only, never paths) | Readiness — pull the instance from rotation when a fatal local precondition is broken (e.g. wrong `DATA_DIR`). |
-| `/health` | Full deep probe; anonymous callers get a 30s-cached redacted public view | Public + token for full view | Backward-compatible contract used by e2e smoke, drills, MCP, and host plugins. |
-| `/diagnostics` | Same full deep probe as authenticated `/health`, always fresh | Token/session required (401 otherwise) | Operator diagnostics without the anonymous fallback view. |
+| `/health` | Full probe; anonymous callers get a 30s-cached redacted public view, authenticated callers use a 60s cache unless `?deep=1` | Public + token for full view | Backward-compatible contract used by e2e smoke, drills, MCP, and host plugins. |
+| `/diagnostics` | Fresh full probe; no anonymous fallback view | Main token or console session required (401 otherwise) | Operator diagnostics without the anonymous fallback view. |
 
-The mem0 singleton is deliberately **not** a `/readyz` check: it initializes lazily, so a cold-started instance would flap 503 until its first request. Its state is the `mem0_singleton` probe in `/diagnostics`.
+The mem0 singleton is deliberately **not** a `/readyz` check: it initializes lazily, so a cold-started instance would flap 503 until its first request. Its state is the `mem0_singleton` probe in `/diagnostics`; native mode reports `not_applicable` rather than a false mem0 result.
 
 ## Why `runtime_paths.data_dir_writable` is visible to anonymous callers (v20.4.1b 裁决)
 
@@ -53,6 +53,7 @@ the common case.
 | `probes.facts_db` | Facts DB file present | `true` | Wrong `DATA_DIR` |
 | `probes.text_fts_db` | Full-text DB present | `true` | Wrong `DATA_DIR` |
 | `probes.mem0_singleton` | Memory runtime initialized | `true` | Configuration or backend failure |
+| `probes.memory_capacity` | Exact native user/bank capacity and 90%/95% levels | `level=normal` | `warning`, `critical`, or `unknown` (never a fabricated 0%) |
 | `probes.port_service` | Local network stack usable | `true` | Host networking restriction |
 | `probes.runtime_paths` | Actual runtime directories and writability | intended writable paths | Delivery template or bind-mount mismatch |
 | `probes.injection_guard_mode` | Effective injection defense mode | `enforce`, no config error | Illegal mode defaults to enforce |
@@ -80,7 +81,7 @@ The public allow-list intentionally excludes deep diagnostics. With a valid API 
 | Paths | `probes.runtime_paths` | Actual `BASE_DIR`, `DATA_DIR`, `LOG_DIR`, `facts_db`, writability, package-escape detection, and `path_consistency` — a WARNING when the mem0 config's `vector_store.config.path` / `history_db_path` do not resolve under the effective `AIDUMEM_DATA_DIR` (changing that variable relocates only SQLite; see docs/DEPLOY_DOCKHOLD.md). |
 | Recall | `probes.vector_backend*`, `probes.local_embed`, `probes.rerank_*`, `probes.recall_verdict_threshold_effective` | Which recall legs are configured, reachable, or degraded. |
 | Gears | `probes.engine_gear`, `probes.llm_gear`, `probes.engine_mode_policy` | Active gear, breaker state, thresholds, cooldown, and policy-disabled legs. |
-| Capacity | `probes.facts_active_count`, `probes.facts_watermark_effective`, `probes.wal_total_bytes`, `probes.process_rss_mb`, `probes.process_max_rss_mb`, `probes.process_open_fds`, `probes.process_threads` | Fact size, WAL recovery pressure, and process resource pressure. |
+| Capacity | `probes.memory_capacity`, `probes.facts_active_count`, `probes.facts_watermark_effective`, `probes.wal_total_bytes`, `probes.process_rss_mb`, `probes.process_max_rss_mb`, `probes.process_open_fds`, `probes.process_threads` | Exact native user/bank capacity, fact size, WAL recovery pressure, and process resource pressure. |
 | Reliability | `probes.feature_failures*`, `degraded_details`, `warnings` | Explicit ledger of soft-failed memory work and next actions. |
 | LLM attempts | `probes.llm_channel` | Passive primary/fallback counts, reasons, durations and success rates for the last rolling hour; no model call is made by this probe. |
 | Security | `probes.injection_guard_mode`, `probes.auth_gate_enabled`, `probes.auth_api_token_set`, `probes.auth_ui_password` | Effective security mode. Credentials are never returned. |

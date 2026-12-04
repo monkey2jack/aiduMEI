@@ -123,10 +123,19 @@ def _collect_raw_session_turns(session_id: str, user_id: str,
         from ducky.bank_contract import make_scope
         from ducky.scope_sql import scope_clause
         _scope, _params = scope_clause(make_scope(user_id, bank_id), flavor="canonical")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(verbatim_turns)")}
+        if "recall_policy" in columns:
+            query = (
+                "SELECT id, content, recorded_at, created_at, recall_policy "
+                "FROM verbatim_turns WHERE session_id=?"
+            )
+        else:
+            query = (
+                "SELECT id, content, recorded_at, created_at, '{}' AS recall_policy "
+                "FROM verbatim_turns WHERE session_id=?"
+            )
         rows = conn.execute(
-            "SELECT id, content, recorded_at, created_at FROM verbatim_turns "
-            f"WHERE session_id=?{_scope} "
-            "ORDER BY id DESC LIMIT ?",
+            query + f"{_scope} ORDER BY id DESC LIMIT ?",
             (session_id, *_params, MAX_SOURCE),
         ).fetchall()
     except sqlite3.Error as exc:
@@ -137,7 +146,8 @@ def _collect_raw_session_turns(session_id: str, user_id: str,
     rows.reverse()
     return [
         {"ref": f"verbatim:{row[0]}", "turn": index,
-         "created_at": row[2] or row[3], "text": str(row[1] or "").strip()}
+         "created_at": row[2] or row[3], "text": str(row[1] or "").strip(),
+         "metadata": json.loads(row[4] or "{}")}
         for index, row in enumerate(rows, 1) if str(row[1] or "").strip()
     ]
 
@@ -180,8 +190,11 @@ def collect_session_memories(session_id: str, *, user_id: str = "",
         return []
     uid = user_id or DEFAULT_USER_ID
     bid = bank_id or DEFAULT_BANK_ID
-    raw_rows = _collect_raw_session_turns(session_id, uid, bid)
-    if len(raw_rows) >= MIN_MEMORIES:
+    raw_rows_all = _collect_raw_session_turns(session_id, uid, bid)
+    from ducky.write_policy import recall_exclusion_reason
+    raw_rows = [r for r in raw_rows_all if not recall_exclusion_reason(r["text"], r.get("metadata"))]
+    # Do not reintroduce excluded raw turns through their semantic duplicates.
+    if len(raw_rows_all) >= MIN_MEMORIES or len(raw_rows) != len(raw_rows_all):
         return raw_rows
     rows: list[dict[str, Any]] = []
     refs = _collect_sidecar_refs(session_id, uid, bid)
@@ -233,6 +246,7 @@ def collect_session_memories(session_id: str, *, user_id: str = "",
     elif missing:
         logger.info("会话 %s 萃取：%d/%d 条原文取不到，按现有的提炼",
                     session_id[:32], missing, len(refs))
+    rows = [r for r in rows if not recall_exclusion_reason(r["text"], r.get("metadata"))]
     return rows if len(rows) >= len(raw_rows) else raw_rows
 
 

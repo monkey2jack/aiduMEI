@@ -1,5 +1,5 @@
 {
- "schema": "regression.v3.result",
+ "schema": "regression.v3.baseline",
  "cases_version": "v3.0-public-synthetic",
  "per_category": {
   "fact_recall": {
@@ -18,9 +18,9 @@
    "score": 1.0
   },
   "temporal": {
-   "pass": 24,
+   "pass": 25,
    "n": 25,
-   "score": 0.96
+   "score": 1.0
   },
   "abstain": {
    "pass": 23,
@@ -34,21 +34,17 @@
   }
  },
  "total": {
-  "pass": 164,
+  "pass": 165,
   "n": 171,
-  "score": 0.9591
+  "score": 0.9649
  },
- "runtime_s": 17.53,
- "seed_s": 10.53,
+ "runtime_s": 35.18,
+ "seed_s": 21.34,
  "mode": "local-inprocess(hash-embed, verdict_threshold=0.46)",
  "failed": [
   {
    "id": "fr-013",
    "category": "fact_recall"
-  },
-  {
-   "id": "tm-001",
-   "category": "temporal"
   },
   {
    "id": "ab-008",

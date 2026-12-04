@@ -1,19 +1,19 @@
 # aiduMEI 版本演进史
 
 ## v0.9.1 (f0.9+ · 2026-11-22 · 正式适配 pi + 召回体验收敛 · 公开翻牌)
-> 当前维护树计数 (2026-11-30, 版本不变): 用例总数 4831 → 5022 (行为 4356 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
+> 当前维护树计数 (2026-12-04, 版本不变): 用例总数 4865 → 5065 (行为 4399 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
 
-> **发布时收集数 4820 → 4831**（行为 4199 + 脚本/钩子 486 + 守卫 146）；OpenChamber 20 项、pi 23 项原生 Node 行为测试另计。公开 Tag 与 Release 统一且仅为 **f0.9+**。
+- 同版维护：重排低分与本次查询的向量、词面双重首位证据冲突时，保留原复合分并显式标记 `_rerank_evidence_conflict`；真实重排低分仍保留，普通候选继续融合和过滤，不调整部署阈值。此保守规则需同源质量实测，不表示模型意见已被证实错误。
 
-- **同版维护**：重排低分与向量、词面双重首位证据冲突时，保留原复合分并标记 `_rerank_evidence_conflict`；保留真实低分，不调整部署阈值。
-- **正式适配 pi（第六个一等宿主）**：原生 `index.ts` 覆盖 `before_agent_start` 召回、`agent_settled` 持久写入、会话萃取与摘要再落库；`manage.mjs` 提供 install/check/uninstall。真实 pi 1.6.0 双会话暗号写入与召回通过，最终 provider 请求含 nonce 围栏；17 项 Node 行为测试通过。
-- **迁移边界**：只提供升级与工具，不自动部署到当前 pi、不读取项目 `.env`；工作区白名单、持久 outbox、幂等回执、故障重试、held 留证与重启续传齐备。
-- **verbatim 召回门控**：未经 rerank 评分验证的原文召回行，仅在用户显式询问原文措辞时可用；其余查询剔除并计入 gate dropped。f0.3 体验裁决的落地（CC 用户体验优先）。
-- **recall_policy 溯源列**：verbatim vault 新增 `recall_policy` 列（含 recall_excluded 原因与 test provenance），召回排除可审计、误伤可回查。
-- **fresh rerank verdict 修复**：重排生效后使用融合相关性分判定 found/not_found，避免旧向量分把低相关噪声误判为 found。
-- **测试语料 4820 → 4822**：新增召回体验、rerank 拒判与融合分 verdict 共 4 用例；README（中英）/CHANGELOG/version.py 计数守卫同步（无宿主套件口径 4810）。
-- **pi 完全适配（同版补丁，不升版本号）**：pi 插件新增 `memory_search` / `memory_remember` 工具与可选 `memory_forget`（墓碑可恢复、单进程上限 20），工具只用插件绑定的身份，模型看不到钥匙，并在系统提示中禁止 curl API；萃取节流按服务端 `retry_after_sec` 一次性重排、最多 6 次，不再每分钟轮询；`manage.mjs check` 报告被替换状态目录中滞留的任务；LLM 主备模型链（`llm.config.fallbacks`）主模型无内容或异常时依次降级，并发闸门超时不换模型；`/health` 的 `engine_mode_policy` 如实报告 native 内核无本地备胎索引。新增 8 个 Python 用例、6 项 Node 用例。
-- 版本三方对齐：SERVICE_VERSION 0.9.1（pyproject.toml / manifest.json / integrations/openchamber/package.json 同步），FULL_VERSION f0.9.1，公开 Tag/Release 翻牌为 **f0.9+**。
+> **发布时收集数 4855 → 4865**（行为 4233 + 脚本/钩子 486 + 守卫 146）；pi 原生适配器另有 **23 项 Node 行为测试**。公开 Tag 与 Release 统一且仅为 **f0.9+**，不添加 hotfix/final 等后缀。
+
+- **正式适配 pi（第六个一等宿主）**：新增 `integrations/pi/` 原生 `index.ts`、`manage.mjs`、中文指南与三平台 CI。`before_agent_start` 注入 nonce 围栏记忆；`agent_settled` 从当前活动分支提取真实问答，经持久 outbox 与 `/add` 落库；`session_shutdown` 持久化萃取任务，摘要必须再经 `/add` 写回。
+- **可靠性**：稳定幂等键与回执、原子写入、网络故障重试、永久拒绝 held 留证、重启续传、工作区 realpath 白名单、测试凭据与生产隔离；不读取项目 `.env`，不启动工厂级后台资源。
+- **真实 pi 验收**：pi 1.6.0 两个独立会话完成暗号写入与跨会话召回，最终 provider 请求确认 nonce 围栏存在；17 项 Node 测试覆盖召回围栏、分支提取、重试、held、重启、摘要落库与安装/卸载。
+- **fresh rerank verdict 修复**：fresh rerank 生效后使用 `_hybrid_score` 融合分判 found/not_found，不再让旧向量分把低相关噪声误判为 found；新增 2 个参数化回归用例，Python 总数保持 4857。
+- **迁移边界**：本版只提供升级与安装工具，不自动部署到当前 pi，也不迁移 Claude Code / 现有助手；目标机器以后执行 `node integrations/pi/manage.mjs install ...` 即可。
+- **pi 完全适配（同版补丁，不升版本号）**：pi 插件新增 `memory_search` / `memory_remember` 工具与可选 `memory_forget`（墓碑可恢复、单进程上限 20），工具只用插件绑定的身份，绝不暴露钥匙，并在系统提示中禁止 curl API；萃取节流改按服务端 `retry_after_sec` 一次性重排、最多 6 次，不再每分钟轮询；`manage.mjs check` 报告被替换状态目录中滞留的任务；LLM 主备模型链（`llm.config.fallbacks`）主模型无内容或异常时依次降级，并发闸门超时不换模型；`/health` 的 `engine_mode_policy` 如实报告 native 内核无本地备胎索引（`local_fallback_index`）。新增 8 个 Python 用例、6 项 Node 用例。
+- 版本对齐：SERVICE_VERSION 0.9.1 / FULL_VERSION f0.9.1（pyproject.toml、manifest.json、OpenChamber 与 pi package 同步）；公开版本名只有 **f0.9+**。
 
 ## v0.9.0 (f0.9 · 2026-11-19 · 正式适配 OpenChamber · 公开翻牌)
 

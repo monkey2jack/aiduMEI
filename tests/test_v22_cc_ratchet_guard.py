@@ -62,8 +62,8 @@ _BASELINE: dict[str, dict[str, tuple[int, str]]] = {
     # 路由注册器（register_*_routes）：CC 高是因为把多个路由函数组装进一个函数体，
     # 业务复杂度低，不拆；CC 只许降。
     "ducky/hot/health.py": {
-        "register_health_routes": (155, "组装器：把 11+ 探针装进一个函数，业务复杂度低"),
-        "_run_full_probe": (142, "健康探针聚合器，v22.0 待拆（Sonnet P0-1）"),
+        "register_health_routes": (181, "f0.9+ 审计整改：实时授权健康、深诊断缓存路由与容量告警组装；回归覆盖健康与诊断契约"),
+        "_run_full_probe": (154, "f0.9+ 审计整改：native 容量状态、补丁台账三态与健康降级明细"),
     },
     "ducky/hot/add.py": {
         "register_add_routes": (143, "组装器"),
@@ -72,11 +72,14 @@ _BASELINE: dict[str, dict[str, tuple[int, str]]] = {
     "ducky/hot/search.py": {
         "register_search_routes": (50, "组装器"),
         # f0.6.3：workspace 快路抽 _try_workspace_route(cc 6),search 34→30。
-        "search": (30, "/search 路由主体"),  # f0.6 W-20 时间窗 +3 分支已随时间窗拆出迁走
+        "search": (35, "f0.9+ 审计整改：测试来源隔离、降级回声过滤与旧适配器调用兼容"),  # f0.6 W-20 时间窗 +3 分支已随时间窗拆出迁走
         "_try_workspace_route": (6, "workspace 快路:f0.6.3 自 search 拆出,行为逐字不变"),
     },
     "ducky/hot/crud.py": {
         "register_crud_routes": (104, "组装器；f0.6 W-25 limit 钳制 +3、f0.6+++ /update 认 verbatim:N +1（修复性增长）"),
+    },
+    "ducky/session_distill.py": {
+        "collect_session_memories": (26, "f0.9+ 审计整改：读取来源策略并阻断测试原文和 sidecar 进入会话萃取"),
     },
     "ducky/hot/legacy_routes.py": {
         "register_legacy_routes": (90, "组装器"),

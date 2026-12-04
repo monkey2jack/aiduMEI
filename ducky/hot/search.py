@@ -330,6 +330,8 @@ def compute_recall_verdict(
     if verified_original:
         return "found", "rerank_verified_original"
     if threshold > 0.0 and (top_score is None or top_score < threshold):
+        if vector_leg_failed:
+            return "degraded", "weak_after_leg_failure"
         return "not_found", "below_threshold"
     return "found", "scored"
 
@@ -474,18 +476,21 @@ def _cached_search(req, uid, bank_id, limit, started_at):
     return key, cached
 
 
-def _compatible_hybrid_kwargs(hybrid, hybrid_kwargs):
-    """Keep older in-process adapters compatible with provenance filtering."""
-    try:
-        import inspect
-        signature = inspect.signature(hybrid)
-        if "include_test" not in signature.parameters and not any(
-                param.kind is inspect.Parameter.VAR_KEYWORD
-                for param in signature.parameters.values()):
-            hybrid_kwargs.pop("include_test")
-    except (TypeError, ValueError):
-        hybrid_kwargs.pop("include_test", None)
-    return hybrid_kwargs
+def _engine_mode_fields(telemetry):
+    from ducky.engine_mode import cloud_leg_enabled
+    from ducky.gear import gear_status
+
+    gear = gear_status()
+    leg = telemetry.get("vector_leg")
+    local = not cloud_leg_enabled() or leg in ("local", "local_fallback", "fts_only")
+    mode = "lite" if local else gear["mode"]
+    fields = {"engine_mode": mode}
+    if telemetry.get("degradation_reason"):
+        fields["degraded"] = [telemetry["degradation_reason"]]
+    if mode == "lite":
+        fields["engine_mode_reason"] = gear.get("last_shift_reason")
+        fields["confidence_scale"] = "lexical" if leg == "fts_only" else "local-bge-small-zh"
+    return fields
 
 
 def register_search_routes(app: FastAPI) -> None:
@@ -584,13 +589,27 @@ def register_search_routes(app: FastAPI) -> None:
                     "bank_id": bank_id, "session_id": _req_session_id(req),
                     "include_test": req.include_test,
                 }
-                _compatible_hybrid_kwargs(hybrid, hybrid_kwargs)
+                # Keep compatibility with older in-process adapters while
+                # passing provenance controls to the current implementation.
+                try:
+                    import inspect
+                    signature = inspect.signature(hybrid)
+                    if "include_test" not in signature.parameters and not any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD
+                            for param in signature.parameters.values()):
+                        hybrid_kwargs.pop("include_test")
+                except (TypeError, ValueError):
+                    hybrid_kwargs.pop("include_test", None)
                 results = hybrid(mem, req.query, uid, effective_limit, **hybrid_kwargs)
                 logger.info("🔍 hybrid 召回: query_len=%d query_fp=%s user_id=%s bank_id=%s → %d 条", len(req.query), _query_fingerprint(req.query), _normalize_user_id(req.user_id), req.bank_id, len(results))
             except Exception as e:
                 recall_path = "mem0_degraded"
                 logger.debug(f"混合召回不可用，降级 mem0 搜索: {e}")
                 raw = mem.search(req.query, filters=vector_scope_filters(uid, bank_id), top_k=min(max(effective_limit * 3, 20), 300))   # v20.3.2：扇出硬顶，不靠输入边界间接保证
+                if isinstance(raw, dict) and raw.get("native_embedding_error"):
+                    from ducky.engine import _set_recall_telemetry
+                    reason = raw["native_embedding_error"]
+                    _set_recall_telemetry(vector_leg="fts_only", error=reason, degradation_reason=reason)
                 results = raw.get("results", raw) if isinstance(raw, dict) else raw
                 # 🔴v20：默认域不下推 bank_id（下推=清空存量），命名域的点在这里剔除。
                 results = [it for it in (results or []) if vector_item_in_bank(it, bank_id)]
@@ -646,6 +665,12 @@ def register_search_routes(app: FastAPI) -> None:
             gate_telem = last_gate_telemetry()
             # f0.7+ 原则 3/6/9：每条标出处（推断条目 inferred=true）与层级；
             # 「不带当日流水」「少而准」两个开关默认关（影子期只标不滤）。
+            # Cover degraded bare-search results as well as the scored path.
+            if _req_session_id(req):
+                from ducky.scoring import echo_suppress_enabled, _load_echo_refs, _drop_echo
+                if echo_suppress_enabled():
+                    results = _drop_echo(results, _load_echo_refs(
+                        results, _req_session_id(req), uid, bank_id))
             from ducky.write_policy import annotate_and_filter
             results = fold_recall_candidates(results, user_id=uid, bank_id=bank_id)
             results = annotate_and_filter(results, effective_limit)
@@ -675,36 +700,13 @@ def register_search_routes(app: FastAPI) -> None:
                 # v20.2：云腿断但本请求已落本地腿——备胎拿出货就是 found
                 # （engine_mode=lite 如实标注）；备胎空手 = 系统能力受损，
                 # 仍判 degraded，绝不冒充「查无此忆」。
-                vector_leg_failed=(
-                    recall_telem.get("vector_leg") == "failed"
-                    or (recall_telem.get("vector_leg") == "local_fallback"
-                        and not results)
-                ),
+                vector_leg_failed=recall_telem.get("vector_leg") in ("failed", "fts_only", "local_fallback"),
                 recall_path=recall_path,
                 verified_original=any(row.get("_rerank_original_verified") is True for row in results),
             )
             if verdict == "degraded":
                 logger.warning("召回判语 degraded：%s（vector_leg=%s）",
                                verdict_basis, recall_telem.get("error", "-"))
-            # v20.2 自动挡（WP-H）：挡位如实随响应下发。lite 挡的置信分
-            # 是本地模型口径，与云模型分数不可直接比较 —— 降挡是保命，
-            # 不是无损平替，口径差异必须让调用方看得见。
-            from ducky.gear import gear_status
-            _gs = gear_status()
-            # 本次请求实际用的腿比系统挡位更诚实：half-open 探测成功的那次
-            # 查询真真切切吃的是云腿，报 lite 反而是撒谎。
-            _leg = (recall_telem or {}).get("vector_leg", "")
-            # v20.2.3（外审 A-4 配套）：先看**部署配置**再看腿。本地档下云腿
-            # 被整条关闭，gear_status 会如实报 disabled_by_policy —— 那是给
-            # 运维看的探针词，不该外泄进 /search 的响应契约（调用方按
-            # full|lite 解析）。本地档恒在本地腿上，就报 lite。
-            from ducky.engine_mode import cloud_leg_enabled
-            if not cloud_leg_enabled():
-                _this_mode = "lite"
-            elif _leg in ("local", "local_fallback"):
-                _this_mode = "lite"
-            else:
-                _this_mode = _gs["mode"]
             observation = _observe_final_evidence(req.query, results, uid, bank_id)
             resp = {
                 "status": "ok", "results": results,
@@ -718,11 +720,8 @@ def register_search_routes(app: FastAPI) -> None:
                 "recall_verdict": verdict,
                 "verdict_basis": verdict_basis,
                 "recall_confidence": strength.get("decision_score", strength["top_score"]),
-                "engine_mode": _this_mode,
             }
-            if _this_mode == "lite":
-                resp["engine_mode_reason"] = _gs.get("last_shift_reason")
-                resp["confidence_scale"] = "local-bge-small-zh"
+            resp.update(_engine_mode_fields(recall_telem))
             # f0.8+ C：rerank 超时 / 预算用完 / 熔断时结果是未重排的，顶层明示一个标记。
             _annotate_rerank_degradation(resp, rerank_telem)
 
@@ -734,7 +733,8 @@ def register_search_routes(app: FastAPI) -> None:
             # （同一课第三次：挂钩要落在真实缝位上，不是看着像的那个地方。）
             # 失败静默：观测不该拖垮被观测的东西。
             _log_search_result(req, results, _search_t0)
-            search_cache.put(_cache_key, uid, resp)
+            if not resp.get("degraded") and verdict != "degraded":
+                search_cache.put(_cache_key, uid, resp)
             return resp
         except HTTPException:
             # P1-4 教训：HTTPException 必须先放行 —— 否则上面跨殿借阅拒绝

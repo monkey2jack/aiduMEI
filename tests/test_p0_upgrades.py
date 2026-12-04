@@ -116,6 +116,13 @@ def _fresh_facts_db():
 # P0-1  时间戳记忆：时间过滤参数归一化
 # ════════════════════════════════════════════════════════════════
 
+def test_search_request_preserves_time_window():
+    from ducky.api_models import SearchRequest
+
+    req = SearchRequest(query="synthetic", before="2026-01", after="2025-06")
+    assert (req.before, req.after) == ("2026-01", "2025-06")
+
+
 def test_time_bound_year():
     from ducky.facts_recall import _parse_time_bound
     assert _parse_time_bound("2026") == "2026-01-01"

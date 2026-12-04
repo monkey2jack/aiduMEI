@@ -94,8 +94,19 @@ class Smoke:
             self.record("health", "FAIL", "health_status is not ok", data)
             return
         probes = data.get("probes") or {}
-        required = ("facts_db", "text_fts_db", "mem0_singleton", "port_service")
+        required = ("facts_db", "text_fts_db", "port_service")
         missing = [name for name in required if probes.get(name) is not True]
+        # Native mode intentionally has no mem0 singleton. Accept its explicit
+        # three-state probe while keeping mem0 deployments strict.
+        singleton = probes.get("mem0_singleton")
+        kernel = probes.get("memory_kernel") or {}
+        native_not_applicable = (
+            isinstance(singleton, dict)
+            and singleton.get("state") == "not_applicable"
+            and kernel.get("mode") == "native"
+        )
+        if not native_not_applicable and singleton is not True:
+            missing.append("mem0_singleton")
         if missing:
             self.record("health", "FAIL", f"failed probes: {missing}", probes)
             return

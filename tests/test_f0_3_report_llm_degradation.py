@@ -135,7 +135,7 @@ def _full(rep, monkeypatch, health=None):
     monkeypatch.setattr(rep, "_git_describe", lambda: dict(ANCHORED))
     monkeypatch.setattr(rep, "_git_commit", lambda: "0" * 40)
     base = {"health_status": "ok", "status": "ok", "degraded": [], "warming_up": [],
-            "warnings": [], "probes": {}}
+            "warnings": [], "probes": {"memory_capacity": {"level": "normal"}}}
     return rep._full_report(health or base)
 
 
@@ -143,7 +143,7 @@ def test_full_report_surfaces_degradation_top_level_and_exits_2(monkeypatch):
     rep = _report_module()
     _seed(20, 5)
     health = {"health_status": "ok", "status": "ok", "degraded": [], "warming_up": [],
-              "warnings": [], "probes": {}}
+              "warnings": [], "probes": {"memory_capacity": {"level": "normal"}}}
     report = _full(rep, monkeypatch, health)
     assert report["llm_degradation_24h"]["warning"] is True
     assert report["anomalies"]["warnings"], "the degradation must surface as a warning"

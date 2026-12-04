@@ -91,7 +91,7 @@ retention is reported in `not_cleared`; this proves live/recall cleanup, not
 physical erasure. The operator must separately revoke the temporary extra key
 and record that action. No broad deletion or direct database editing is used.
 
-The deployed runner itself can be exercised safely on a development host against a fresh
+The deployed runner itself can be exercised safely on summer against a fresh
 temporary real API with an enforced extra key and offline hash embeddings:
 
 ```sh

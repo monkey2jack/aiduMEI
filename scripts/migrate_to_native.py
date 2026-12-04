@@ -210,34 +210,8 @@ def import_verbatim(nm, facts) -> dict:
 
 
 def embed_missing(nm, embedder) -> int:
-    """给没有向量(或改写后向量待补 _embed_pending)的记忆补嵌入。幂等:只处理缺的。
-
-    f0.7 P0-5(外审 haiku P2-8):逐条独立提交,网络调用不在写事务里;单条失败记数后继续,不再一条超时整批回滚。
-    返回成功补上的条数;失败条数写进 nm.last_embed_failures 供报告。"""
-    from ducky.memory_kernel.impl_native import _pack
-    rows = nm.conn.execute(
-        "SELECT m.mid, m.content, m.metadata FROM memories m LEFT JOIN memory_vectors v ON v.mid=m.mid"
-        " WHERE v.mid IS NULL OR json_extract(m.metadata, '$._embed_pending') = 1").fetchall()
-    done = failed = 0
-    for mid, text, md in rows:
-        try:
-            vec = embedder.embed(text, "add")
-        except Exception as exc:          # 网络/配额:跳过这一条,下次再补
-            failed += 1
-            print(f"embed_missing: mid={mid} skipped ({type(exc).__name__})", file=sys.stderr)
-            continue
-        if not vec:
-            failed += 1
-            continue
-        meta = json.loads(md or "{}")
-        meta.pop("_embed_pending", None)
-        with nm.conn:
-            nm.conn.execute("INSERT OR REPLACE INTO memory_vectors VALUES (?,?,?)", (mid, len(vec), _pack(vec)))
-            nm.conn.execute("UPDATE memories SET metadata=? WHERE mid=?",
-                            (json.dumps(meta, ensure_ascii=False, default=str), mid))
-        done += 1
-    nm.last_embed_failures = failed
-    return done
+    """Use the native repair transaction for the operator's historical migration."""
+    return nm.embed_missing(embedder)
 
 
 def normalize_candidates(c) -> dict:

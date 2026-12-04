@@ -31,6 +31,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import threading
 import time
@@ -333,6 +334,19 @@ def current_mode(*, now: Optional[float] = None) -> str:
 def gear_status(*, now: Optional[float] = None) -> dict:
     return _EMBED.status(now=now)
 
+@contextmanager
+def _probe_errors(name, record_failure=None):
+    """Isolate each background operation; only external probes charge a breaker."""
+    try:
+        yield
+    except Exception as exc:
+        if record_failure is None:
+            logger.warning("%s: %s", name, type(exc).__name__)
+        else:
+            record_failure(str(exc))
+            logger.debug("%s: %s", name, exc)
+
+
 def _run_half_open_probe() -> None:
     """Single active probe for half-open cloud legs.
 
@@ -352,7 +366,7 @@ def _run_half_open_probe() -> None:
     try:
         # ── 嵌入腿 ──
         if _EMBED.mode() == "lite" and should_try_cloud():
-            try:
+            with _probe_errors("云嵌入腿主动探测失败", record_cloud_failure):
                 from ducky.mem0_runtime import get_memory
                 memory = get_memory()
                 client = getattr(memory, "embedding_model", None)
@@ -360,12 +374,15 @@ def _run_half_open_probe() -> None:
                     client.embed("aiduMEI gear probe", "search")
                     record_cloud_success()
                     logger.info("⚙️ 云嵌入腿：主动探测成功，恢复信号已上报")
-            except Exception as exc:
-                record_cloud_failure(str(exc))
-                logger.debug("云嵌入腿主动探测失败: %s", exc)
+        # Share the existing recovery tick; never send local-only or shadow rows to the embedder.
+        from ducky.engine_mode import cloud_leg_enabled
+        from ducky.mem0_runtime import get_memory, native_kernel_active
+        if cloud_leg_enabled() and native_kernel_active() and _EMBED.mode() == "full":
+            with _probe_errors("native recovery tick"):
+                get_memory().repair_pending_vectors(limit=4)
         # ── LLM 腿（v20.3.1）：探针只探一次 embed 的旧病不重演 ──
         if _LLM.mode() == "lite" and should_try_llm():
-            try:
+            with _probe_errors("LLM 腿主动探测失败", record_llm_failure):
                 from ducky.llm_client import call_llm
                 result = call_llm(
                     "Reply with the single word: ok",
@@ -377,9 +394,6 @@ def _run_half_open_probe() -> None:
                 else:
                     # 返回 None 是「LLM 不可用」的既有降级契约，算失败信号
                     record_llm_failure("probe returned None")
-            except Exception as exc:
-                record_llm_failure(str(exc)[:120])
-                logger.debug("LLM 腿主动探测失败: %s", exc)
     finally:
         _schedule_probe_timer()
 

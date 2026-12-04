@@ -1160,6 +1160,9 @@ def autosink_from_distill(summary: str, user_id: str = DEFAULT_USER_ID,
     if os.environ.get("AIDUMEI_CORE_AUTOSINK", "1").strip().lower() in ("0", "false", "no"):
         return {"status": "skipped", "reason": "disabled"}
     text = (summary or "").strip()
+    from ducky.write_policy import recall_exclusion_reason
+    if recall_exclusion_reason(text):
+        return {"status": "skipped", "reason": "excluded_source"}
     if len(text) < 12:
         return {"status": "skipped", "reason": "empty_summary"}
 

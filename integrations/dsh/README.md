@@ -45,7 +45,7 @@ and native absolute paths. For the npm host, `DSH_CLI_ENTRY` can name the
 installed `@deepseek-ai/dsh/lib/bin.js`. Put the host's Node and pnpm on `PATH`.
 
 The manager backs up `package.json`, `cordis.patch.yml`, `pnpm-lock.yaml` and
-`pnpm-workspace.yaml` under the selected profile's `.cache-backups/` before
+`pnpm-workspace.yaml` under the selected profile's `.aidumei-backups/` before
 installing. Existing YAML block-sequence patches are preserved. Convert a
 nonempty JSON/flow-style patch to a YAML block sequence before installation;
 the manager refuses to rewrite an unknown configuration format.

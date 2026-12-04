@@ -1,5 +1,5 @@
 {
- "schema": "regression.v3.result",
+ "schema": "regression.v3.baseline",
  "cases_version": "v3.0-public-synthetic",
  "per_category": {
   "fact_recall": {
@@ -38,8 +38,8 @@
   "n": 171,
   "score": 0.9591
  },
- "runtime_s": 16.88,
- "seed_s": 9.78,
+ "runtime_s": 29.6,
+ "seed_s": 15.72,
  "mode": "local-inprocess(hash-embed, verdict_threshold=0.46)",
  "failed": [
   {

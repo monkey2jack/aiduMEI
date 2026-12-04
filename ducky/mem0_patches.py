@@ -84,15 +84,18 @@ def _record(pid: str, status: str, detail: str = "", **extra: Any) -> None:
         logger.info("mem0 补丁 %s 已应用：%s", pid, detail)
 
 
-def patch_status() -> dict[str, Any]:
+def patch_status(*, kernel: str | None = None) -> dict[str, Any]:
     """给 /health 用。ok=False 表示有补丁 drift 或 failed，需要人介入。"""
     with _LEDGER_LOCK:
         ledger = {k: dict(v) for k, v in _PATCH_LEDGER.items()}
     with _COUNTER_LOCK:
         counters = dict(_COUNTERS)
     bad = [k for k, v in ledger.items() if v.get("status") in ("drift", "failed")]
+    not_applicable = kernel == "native" and not ledger
     return {
-        "ok": not bad and bool(ledger),
+        "ok": not bad and (bool(ledger) or not_applicable),
+        "mode": kernel or "mem0",
+        "state": "not_applicable" if not_applicable else "failed" if bad else "ready" if ledger else "pending",
         "problems": bad,
         "patches": ledger,
         "counters": counters,

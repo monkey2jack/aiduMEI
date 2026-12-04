@@ -772,6 +772,18 @@ def _load_echo_refs(candidates: List[dict], session_id: str,
     echo: set = set()
     if not session_id or not candidates:
         return echo
+    # Native rows carry the authoritative session column; migrated rows may
+    # have no sidecar entry. Never infer a session from matching text.
+    from ducky.memory_types import memory_type_ref
+    for item in candidates:
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        ref = memory_type_ref(item)
+        if ref.startswith("fact:"):
+            continue  # Structured facts retain the documented legacy boundary.
+        origin = item.get("session_id") or md.get("_origin_session_id") or md.get("session_id")
+        if (origin == session_id and item.get("user_id", user_id) == user_id
+                and md.get("bank_id", "default") == bank_id):
+            echo.add(ref)
     try:
         from ducky.memory_types import memory_type_ref
         from ducky.utils import get_facts_conn
@@ -814,8 +826,7 @@ def _drop_echo(candidates: List[dict], echo_refs: set) -> List[dict]:
     kept = []
     for item in candidates:
         if memory_type_ref(item) in echo_refs:
-            logger.info("回声抑制: %s '%s'",
-                        str(item.get("id", ""))[:8], str(item.get("memory", ""))[:20])
+            logger.info("recall_echo_dropped id=%s", str(item.get("id", ""))[:8])
             continue
         kept.append(item)
     return kept
@@ -908,6 +919,28 @@ def mmr_select(scored: List[dict], limit: int,
             if it.get("_ignited") and len(chosen) < _ig_cap:
                 chosen.append(it)
                 pool.remove(it)
+    # Token coverage is asymmetric, so preserve its exact substring semantics.
+    # Cache each candidate once and update its maximum redundancy only against
+    # the newly selected row. Re-scanning the whole chosen prefix at every
+    # iteration made a 300-candidate, 100-result request need >1M tokenisations.
+    texts = {id(it): str(it.get("memory") or it.get("data") or "") for it in scored}
+    tokens = {key: _overlap_tokens(text) for key, text in texts.items()}
+    lowered = {key: text.lower() for key, text in texts.items()}
+    redundancy = {id(it): 0.0 for it in pool}
+
+    def update_redundancy(selected):
+        other = lowered[id(selected)]
+        if not other:
+            return
+        for candidate in pool:
+            key = id(candidate)
+            toks = tokens[key]
+            if toks:
+                overlap = round(sum(tok in other for tok in toks) / len(toks), 4)
+                redundancy[key] = max(redundancy[key], overlap)
+
+    for selected in chosen:
+        update_redundancy(selected)
     while pool and len(chosen) < limit:
         best = None
         best_score = None
@@ -916,13 +949,14 @@ def mmr_select(scored: List[dict], limit: int,
             # 点火条豁免的是**冗余惩罚**，不是排序本身：让它无条件占位，
             # 会把分更高的非点火条挤掉（点火是「不因近义被淘汰」，
             # 不是「压过所有人」）。这里按 redundancy=0 参与同一场竞争。
-            red = 0.0 if it.get("_ignited") else _redundancy(it, chosen)
+            red = 0.0 if it.get("_ignited") else redundancy[id(it)]
             mmr = lam * rel - (1.0 - lam) * red
             if best_score is None or mmr > best_score:
                 best = it
                 best_score = mmr
         chosen.append(best)
         pool.remove(best)
+        update_redundancy(best)
     return chosen
 
 

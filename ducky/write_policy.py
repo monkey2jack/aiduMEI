@@ -1252,6 +1252,12 @@ def classify(text: str, role: str = "user", md: dict | None = None, *, infer_use
 def enrich_metadata(text: str, role: str, md: dict | None, *, infer_used: bool = False) -> dict:
     """Per-memory metadata stamp (P2/P3/P6).  Additive; caller values win."""
     out = dict(md or {})
+    exclusion = recall_exclusion_reason(text, out)
+    # Explicit probe provenance is a safety label, not an optional policy
+    # decoration: preserve it even when the wider write policy is disabled.
+    if exclusion == "test":
+        out["recall_excluded"] = exclusion
+        out["provenance"] = "test"
     if policy_mode() == "off":
         return out
     try:
@@ -1265,6 +1271,10 @@ def enrich_metadata(text: str, role: str, md: dict | None, *, infer_used: bool =
     out.setdefault("layer", c["layer"])
     if c["condition"] and "condition" not in out:
         out["condition"] = c["condition"]
+    if exclusion:
+        out["recall_excluded"] = exclusion
+        if exclusion == "test":
+            out["provenance"] = "test"
     return out
 
 

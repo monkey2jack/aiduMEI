@@ -43,12 +43,12 @@ def test_shared_prefix_never_proves_equivalence(second):
     ("date", "2026-11-29", "2026-11-30"),
     ("as_of", "2026-11-29", "2026-11-30"),
     ("version", "f0.9+", "f0.9++"),
-    ("scope", "node-a", "node-b"),
+    ("scope", "summer", "hangzhou"),
     ("provenance", "direct", "test"),
     ("epistemic_mode", "direct", "inferred"),
     ("memory_type", "FACTS", "VERBATIM"),
     ("timestamp", "2026-11-29T10:00:00", "2026-11-30T10:00:00"),
-    ("unknown_fact_boundary", "node-a", "node-b"),
+    ("unknown_fact_boundary", "summer", "hangzhou"),
 ])
 def test_explicit_fact_metadata_boundaries_are_preserved(field, first, second):
     rows = [{"id": "a", "memory": "The service is healthy", "metadata": {field: first}},

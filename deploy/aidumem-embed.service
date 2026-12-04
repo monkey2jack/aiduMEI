@@ -8,9 +8,9 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=dev
-WorkingDirectory=/opt/aidumem
+WorkingDirectory=/data/workspace/aiduMEI
 Environment=HOME=/data/home
-ExecStart=/opt/aidumem/.venv/bin/python /opt/aidumem/embed_shim.py
+ExecStart=/data/workspace/aiduMEI/.venv/bin/python /data/workspace/aiduMEI/embed_shim.py
 Restart=on-failure
 RestartSec=5
 

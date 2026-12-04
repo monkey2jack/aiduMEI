@@ -228,7 +228,10 @@ class HttpEmbedder:
             r = self._client.post(self.base + "/embeddings", json=body,
                                   headers={"Authorization": f"Bearer {self._key}"})
             r.raise_for_status()
-            return r.json()["data"][0]["embedding"]
+            vector = r.json()["data"][0]["embedding"]
+            if not isinstance(vector, list) or any(type(v) not in (int, float) for v in vector):
+                raise ValueError("invalid embedding vector")
+            return vector
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:   # 统一成 RuntimeError 交给 _embed 降级
             raise RuntimeError(f"embedding failed: {type(exc).__name__}") from exc
 
@@ -293,12 +296,14 @@ class NativeMemory:
         # 单连接 + 可重入锁:线程池里每线程一连接实测 RSS +60MB;SQLite 写本就串行,读 ~1ms
         self.conn = connect(self.path)
         self._lock = threading.RLock()
+        self._repair_lock = threading.Lock()
+        self._repair_cursor = 0
         self._sqlite_vec = self.conn.execute(
             "SELECT 1 FROM pragma_function_list WHERE name='vec_version'").fetchone() is not None
         self.vector_store = NativeVectorStore(self)   # mem0 VectorStore 形状,client=None
         # f0.7 P0-5(外审 ds A-04):嵌入是网络 I/O,不许持全库锁。insert/add/update/search 先在锁外算好
         # 向量,再在方法体内自己拿锁;其余纯 SQL 方法整体包锁。
-        for name in ("delete", "delete_all", "get", "get_all", "history"):
+        for name in ("delete", "delete_all", "get", "get_all", "count", "history"):
             setattr(self, name, self._locked(getattr(self, name)))
 
     supports_scope = True      # f0.7 P0-2:按 id 的读改删可带 (user_id, bank_id) 定位;调用方据此传租户
@@ -311,14 +316,36 @@ class NativeMemory:
         return run
 
     # ── 工具 ──────────────────────────────────────────────────────
-    def _embed(self, text: str, action: str):
-        if self.embedding_model is None:
-            return None
+    def _try_embed(self, text: str, action: str, *, embedder=None):
+        """Keep an upstream failure distinct from an intentionally lexical-only search."""
+        import httpx
+        from ducky.engine_mode import cloud_leg_enabled
+        model = self.embedding_model if embedder is None else embedder
+        if model is None:
+            return None, "embedding_unconfigured" if cloud_leg_enabled() else None
         try:
-            return self.embedding_model.embed(text, action)
-        except RuntimeError as exc:       # 向量失败不丢正文:FTS 仍可召回,迁移脚本 --embed-missing 可补
-            logger.warning("native embed failed (%s): %s", action, exc)
-            return None
+            vector = model.embed(text, action)
+        except Exception as exc:
+            # Provider adapters may raise parsing or SDK-specific errors outside the HTTP hierarchy.
+            if not cloud_leg_enabled():
+                return None, None
+            cause = exc.__cause__ or exc
+            if isinstance(cause, (TimeoutError, httpx.TimeoutException)):
+                reason = "embedding_timeout"
+            elif isinstance(cause, httpx.HTTPStatusError):
+                reason = f"embedding_http_{cause.response.status_code}"
+            elif isinstance(cause, (OSError, httpx.NetworkError, httpx.RemoteProtocolError)):
+                reason = "embedding_disconnect"
+            elif isinstance(cause, (KeyError, IndexError, ValueError)):
+                reason = "embedding_invalid_response"
+            else:
+                reason = "embedding_unavailable"
+            logger.warning("native %s: %s", action, reason)
+            return None, reason
+        return (vector, None) if vector else (None, "embedding_empty_response")
+
+    def _embed(self, text: str, action: str):
+        return self._try_embed(text, action)[0]
 
     @staticmethod
     def _item(r: sqlite3.Row, score=None) -> dict:
@@ -326,6 +353,8 @@ class NativeMemory:
         md.setdefault("bank_id", r["bank_id"])
         it = {"id": r["id"], "memory": r["content"], "hash": r["hash"], "metadata": md,
               "created_at": r["created_at"], "updated_at": r["updated_at"], "user_id": r["user_id"]}
+        if r["session_id"]:
+            it["session_id"] = r["session_id"]
         for k in ("agent_id", "run_id"):
             if r[k]:
                 it[k] = r[k]
@@ -489,7 +518,11 @@ class NativeMemory:
         """单条落库(影子镜像/迁移共用)。同 (id,租户) 已存在 → 幂等跳过,返回 False。"""
         if not str(user_id or "").strip():
             raise ValueError("native insert 需要非空 user_id")       # f0.7 P0-2(外审 ds A-07):无租户行永远查不到
-        vec = vector if vector is not None else self._embed(text, "add")    # 锁外嵌入
+        vec = vector
+        if vector is None:
+            vec, error = self._try_embed(text, "add")
+            if error:
+                metadata = {**(metadata or {}), "_embed_pending": True}
         with self._lock, self.conn:
             return self._write(mem_id, text, vec, user_id=user_id, metadata=metadata, agent_id=agent_id,
                                run_id=run_id, role=role, created_at=created_at, history=history)
@@ -519,7 +552,9 @@ class NativeMemory:
         if history:
             self._history(c, mem_id, None, text, "ADD", user_id, bank, role)
         self._link_entities(c, mid, mem_id, text, user_id, bank)
-        self._derive_facts(c, mid, text, user_id, bank, md.get("recorded_at") or now)
+        from ducky.write_policy import recall_exclusion_reason
+        if not recall_exclusion_reason(text, md):
+            self._derive_facts(c, mid, text, user_id, bank, md.get("recorded_at") or now)
         if session:
             prev = c.execute("SELECT id FROM memories WHERE user_id=? AND bank_id=? AND session_id=?"
                              " AND mid<? ORDER BY mid DESC LIMIT 1", (user_id, bank, session, mid)).fetchone()
@@ -539,8 +574,13 @@ class NativeMemory:
         if memory_type:
             md["memory_type"] = memory_type
         md.setdefault("lane", "raw")      # 逐轮原话标记:打分层据此给长原话降权(蒸馏线自带 lane=distill)
-        todo = [(str(uuid.uuid4()), role, text, self._embed(text, "add"), _wp_enrich(text, role, md))
-                for role, text in _texts(messages)]
+        todo = []
+        for role, text in _texts(messages):
+            vec, error = self._try_embed(text, "add")
+            enriched = _wp_enrich(text, role, md)
+            if error:
+                enriched = {**enriched, "_embed_pending": True}
+            todo.append((str(uuid.uuid4()), role, text, vec, enriched))
         with self._lock, self.conn:       # 嵌入已在锁外算完;正文/向量/历史/图边一个事务
             for mem_id, role, text, vec, md_i in todo:
                 self._write(mem_id, text, vec, user_id=user_id, metadata=md_i, agent_id=agent_id, run_id=run_id,
@@ -626,6 +666,12 @@ class NativeMemory:
                                  (*args, int(limit or top_k))).fetchall()
         return {"results": [self._item(r) for r in rows]}
 
+    def count(self, *, filters):
+        """Count the exact selected scope without enumerating memory payloads."""
+        where, args = self._where(filters)
+        return int(self.conn.execute(
+            f"SELECT COUNT(*) FROM memories m WHERE {where}", args).fetchone()[0])
+
     def history(self, memory_id, *, user_id=None, bank_id=None):
         sql, args = _and_tenant("SELECT * FROM memory_history WHERE memory_id=?", [str(memory_id)], user_id, bank_id)
         return [dict(r) for r in self.conn.execute(sql + " ORDER BY created_at", args).fetchall()]
@@ -660,9 +706,67 @@ class NativeMemory:
 
     def search(self, query, *, top_k=20, filters=None, threshold=0.1, limit=None, **_kw):
         where, args = self._where(filters)        # 参数先校验,不为坏请求白花一次嵌入
-        qv = self._embed(query, "search")          # 锁外嵌入(f0.7 P0-5)
+        qv, error = self._try_embed(query, "search")
         with self._lock:
-            return self._search_locked(query, qv, where, args, top_k=top_k, threshold=threshold, limit=limit)
+            result = self._search_locked(query, qv, where, args, top_k=top_k, threshold=threshold, limit=limit)
+        if error:
+            result["native_embedding_error"] = error
+        return result
+
+    def lexical_search(self, query, *, filters, limit):
+        where, args = self._where(filters)
+        with self._lock:
+            return self._search_locked(query, None, where, args, top_k=limit, threshold=0.1, limit=limit)
+
+    def repair_pending_vectors(self, limit=4):
+        if self.embedding_model is None or not self._repair_lock.acquire(blocking=False):
+            return 0
+        try:
+            return self.embed_missing(self.embedding_model, limit=limit)
+        finally:
+            self._repair_lock.release()
+
+    def embed_missing(self, embedder, *, limit=None):
+        """Manual migration includes historical gaps. Recovery retries only marked writes."""
+        include_historical = limit is None
+        eligible = " (COALESCE(json_extract(m.metadata,'$._embed_pending'),0)=1 OR (? AND v.mid IS NULL))"
+        query = ("SELECT m.mid,m.id,m.content FROM memories m LEFT JOIN memory_vectors v ON v.mid=m.mid"
+                 " WHERE" + eligible)
+        if include_historical:
+            bounds, params = " ORDER BY m.mid", (True,)
+        else:
+            bounds = " AND m.mid>? ORDER BY m.mid LIMIT ?"
+            params = (False, self._repair_cursor, max(1, min(32, int(limit))))
+        with self._lock:
+            rows = self.conn.execute(query + bounds, params).fetchall()
+            if limit is not None:
+                self._repair_cursor = rows[-1][0] if rows else 0
+        done = failed = 0
+        for mid, mem_id, content in rows:
+            vec, _ = self._try_embed(content, "add", embedder=embedder)
+            if not vec:
+                failed += 1
+                continue
+            try:
+                packed = _pack(vec)
+            except (TypeError, ValueError, OverflowError, struct.error) as exc:
+                failed += 1
+                logger.warning("embed_missing mid=%s: %s", mid, type(exc).__name__)
+                continue
+            with self._lock, self.conn as c:
+                # Compare again after the network call. Atomic claim also covers another writer/process.
+                changed = c.execute(
+                    "UPDATE memories SET metadata=json_remove(COALESCE(metadata,'{}'),'$._embed_pending')"
+                    " WHERE mid IN (SELECT m.mid FROM memories m LEFT JOIN memory_vectors v ON v.mid=m.mid"
+                    " WHERE m.mid=? AND m.id=? AND m.content=? AND" + eligible + ")",
+                    (mid, mem_id, content, include_historical)).rowcount
+                if changed:
+                    c.execute("INSERT OR REPLACE INTO memory_vectors VALUES (?,?,?)", (mid, len(vec), packed))
+                    done += 1
+        if done:
+            _search_cache_stale()
+        self.last_embed_failures = failed
+        return done
 
     def _search_locked(self, query, qv, where, args, *, top_k, threshold, limit):
         k = max(1, min(int(limit or top_k), 300))

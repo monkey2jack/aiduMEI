@@ -32,14 +32,14 @@ logger = logging.getLogger("aiduMEM.RoutesRegistry")
 
 # 扁平根路径：CC 钩子 + 写契约 + 运维
 FLAT_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("GET", "/health"), ("GET", "/livez"), ("GET", "/readyz"), ("GET", "/metrics"),
+    ("GET", "/health"), ("GET", "/livez"), ("GET", "/readyz"), ("GET", "/diagnostics"), ("GET", "/metrics"),
     ("GET", "/api/core-memory"), ("POST", "/search"), ("POST", "/add"),
     ("POST", "/session/distill"), ("POST", "/update"), ("POST", "/delete"),
 })
 
 # /api 子应用：控制台 UI（/login、/login/hint 由 api_server 自己注册）
 UI_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("GET", "/health"), ("GET", "/config"), ("PUT", "/config/{section}"),
+    ("GET", "/health"), ("GET", "/diagnostics"), ("GET", "/config"), ("PUT", "/config/{section}"),
     ("POST", "/config/_speed"), ("POST", "/config/password"), ("POST", "/config/test"), ("GET", "/domains"),
     ("GET", "/crystals"), ("GET", "/dossier"), ("GET", "/events/history"),
     ("GET", "/evolve/report"), ("POST", "/evolve/feedback"),

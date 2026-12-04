@@ -334,7 +334,7 @@ def test_m8_grant_writes_event_ledger():
     from ducky.pantheon import grant_hall_access
     from ducky.event_ledger import ensure_ledger_schema, get_history
     ensure_ledger_schema()
-    g = grant_hall_access("dudu", "agent-two", actions="read", created_by="dudu")
+    g = grant_hall_access("dudu", "xiaohou", actions="read", created_by="dudu")
     hist = get_history(g["grant_id"])
     assert any(h.get("action") == "hall_grant" for h in hist)
 

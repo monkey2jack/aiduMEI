@@ -87,7 +87,7 @@ def test_story_queries_keep_ranked_memories_ahead_of_raw_chatter():
     main = [{"id": "story", "memory": "1995 和 2001 年的经历"}]
     original = [{"id": "verbatim:1", "memory": "好，接上，点点滴滴"}]
     merged = fuse_verbatim(main, original, limit=3,
-                           query="两位角色是怎么认识的 经历")
+                           query="角色甲和角色乙是怎么认识的 经历")
     assert merged[0]["id"] == "story"
     assert all(row["id"] != "verbatim:1" for row in merged[1:])
 

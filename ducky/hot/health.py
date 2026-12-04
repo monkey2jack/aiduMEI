@@ -8,9 +8,10 @@ import re
 import socket
 import sqlite3
 import subprocess
+import threading
 import time
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ducky.version import SERVICE_VERSION, FULL_VERSION, DISPLAY_NAME, CODENAME, CODENAME_ZH
@@ -167,6 +168,8 @@ def _reconcile_degraded_details(degraded: list, probes: dict) -> list:
 #   3. 匿名视图带 TTL 缓存：30 秒内重复匿名请求 **O(1)** 返回，不重跑探针。
 _PUBLIC_TTL_SECONDS = 30
 _PUBLIC_CACHE: dict = {"ts": 0.0, "full": None}
+_FULL_TTL_SECONDS = 60
+_PROBE_LOCK = threading.Lock()
 
 # v20.4 P2-17：/livez 的 uptime 基准。模块加载时刻 ≈ 进程起服务的时刻。
 _START_TS = time.time()
@@ -481,6 +484,32 @@ def _rerank_probe() -> dict:
 
 
 def register_health_routes(app: FastAPI) -> None:
+    full_cache: dict[str, object] = {"ts": 0.0, "value": None, "signature": None}
+
+    def _probe_cache_signature() -> tuple[object, ...]:
+        """Invalidate cached diagnostics when mutable inputs change.
+
+        The expensive probes may be cached, but ingestion counters and auth
+        state must stay truthful for operators and the daily checker.
+        """
+        paths = []
+        try:
+            from ducky import evolve_mem
+            source_paths = (FACTS_DB, TEXT_FTS_DB, evolve_mem.EVOLVE_DB_PATH)
+        except (ImportError, AttributeError):
+            source_paths = (FACTS_DB, TEXT_FTS_DB)
+        for path in source_paths:
+            for candidate in (path, path + "-wal", path + "-shm"):
+                try:
+                    stat = os.stat(candidate)
+                    paths.append((candidate, stat.st_mtime_ns, stat.st_size))
+                except OSError:
+                    paths.append((candidate, None, None))
+        return tuple(paths) + (
+            bool(os.environ.get("AIDUMEM_API_TOKEN", "").strip()),
+            bool(os.environ.get("AIDUMEM_UI_PASSWORD", "").strip()),
+        )
+
     def _run_full_probe() -> dict:
         """B 档：lazy 预热 + 真实探针 + 反静默降级追踪 + 水位预警。
 
@@ -530,8 +559,27 @@ def register_health_routes(app: FastAPI) -> None:
         probes: dict[str, object] = {
             "facts_db": os.path.exists(FACTS_DB),
             "text_fts_db": os.path.exists(TEXT_FTS_DB),
-            "mem0_singleton": is_mem_ready(),
+            "mem0_singleton": {"state": "not_applicable" if _native_kernel_selected()
+                               else "ready" if is_mem_ready() else "not_initialized",
+                               "kernel": "native" if _native_kernel_selected() else "mem0"},
         }
+
+        try:
+            from ducky.memory_kernel import configured_kernel
+            from ducky.layer1_selfcheck import MAX_CAPACITY, CAPACITY_THRESHOLD
+            if configured_kernel() == "native":
+                from ducky.memory_kernel.impl_native import default_db_path
+                from ducky.capacity import native_capacity_snapshot
+                probes["memory_capacity"] = native_capacity_snapshot(
+                    default_db_path(), MAX_CAPACITY, merge_threshold=CAPACITY_THRESHOLD)
+                probes["memory_kernel"] = {"mode": "native", "state": "selected"}
+            else:
+                probes["memory_capacity"] = {"status": "unknown", "level": "unknown",
+                                              "reason": "mem0_scope_pagination_not_configured"}
+                probes["memory_kernel"] = {"mode": "mem0", "state": "selected"}
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError) as _cap_exc:
+            probes["memory_capacity"] = {"status": "unknown", "level": "unknown",
+                                         "reason": type(_cap_exc).__name__}
 
         # v20.3 WP-A-02：恒绿字段不是探针。要么测真事实，要么删掉。
         # 这里的真事实不是“有没有另一个进程监听”（那是巡检脚本的职责），
@@ -606,7 +654,7 @@ def register_health_routes(app: FastAPI) -> None:
         # drift；没有这个探针，「补丁层在 2.0.20 上还对不对」只能靠跑测试才知道。
         try:
             from ducky.mem0_patches import patch_status
-            probes["mem0_patches"] = patch_status()
+            probes["mem0_patches"] = patch_status(kernel="native" if _native_kernel_selected() else "mem0")
             try:
                 from ducky.utils import leaked_transaction_count, leaked_transaction_last
                 probes["sqlite_leaked_transactions"] = {"seen_since_start": leaked_transaction_count(),
@@ -1205,6 +1253,17 @@ def register_health_routes(app: FastAPI) -> None:
 
         # 实体词表探针
         warnings: list[str] = []
+        capacity_probe = probes.get("memory_capacity") or {}
+        if isinstance(capacity_probe, dict):
+            if capacity_probe.get("level") == "warning":
+                warnings.append("memory_capacity_warning: a user/bank is at or above 90% capacity; review and manually consolidate after backup.")
+            elif capacity_probe.get("level") == "critical":
+                warnings.append("memory_capacity_critical: a user/bank is at or above 95% capacity; manual intervention is required.")
+            elif capacity_probe.get("level") == "unknown" and (probes.get("memory_kernel") or {}).get("mode") == "mem0":
+                warnings.append("memory_capacity_unknown: the configured mem0 adapter cannot certify a complete scoped count.")
+        patch_probe = probes.get("mem0_patches") or {}
+        if isinstance(patch_probe, dict) and patch_probe.get("state") in {"pending", "failed"}:
+            warnings.append(f"mem0_patch_status_{patch_probe['state']}: inspect patch ledger before relying on the mem0 compatibility layer.")
         # v20.2.5（外审 F-01）：运行目录不可写要进 warnings 面。
         # 探针阶段（在上面）算好挂在 runtime_paths 里，因为 warnings 这个名字
         # 到这一行才存在 —— Ruff 的 F821 当场抓住了我第一版直接 append 的写法，
@@ -1557,8 +1616,33 @@ def register_health_routes(app: FastAPI) -> None:
         # reconnaissance report. 门禁启用且未授权 → 留键说明的公开视图（见模块头注释）。
         return full
 
+    def _native_kernel_selected() -> bool:
+        try:
+            from ducky.memory_kernel import configured_kernel
+            return configured_kernel() == "native"
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            return False
+
+    def _cached_full_probe(*, fresh: bool = False) -> dict:
+        now = time.time()
+        signature = _probe_cache_signature()
+        if (not fresh and full_cache["value"] is not None
+                and full_cache["signature"] == signature
+                and now - float(full_cache["ts"]) < _FULL_TTL_SECONDS):
+            return full_cache["value"]
+        with _PROBE_LOCK:
+            now = time.time()
+            signature = _probe_cache_signature()
+            if (not fresh and full_cache["value"] is not None
+                    and full_cache["signature"] == signature
+                    and now - float(full_cache["ts"]) < _FULL_TTL_SECONDS):
+                return full_cache["value"]
+            value = _run_full_probe()
+            full_cache.update(ts=now, value=value, signature=signature)
+            return value
+
     @app.get("/health")
-    def health(request: Request):
+    def health(request: Request, deep: int = 0):
         """对外契约端点：授权拿完整探针；匿名拿留键公开视图（30s TTL 缓存）。"""
         _gate, _authz = _resolve_authz(request)
         _anonymous = not _full_view_allowed(_gate, _authz, request)
@@ -1566,7 +1650,15 @@ def register_health_routes(app: FastAPI) -> None:
                 and time.time() - _PUBLIC_CACHE["ts"] < _PUBLIC_TTL_SECONDS:
             # 匿名 + 30s 内已有全量结果：不重跑探针（Codex F-12）。
             return _public_view(_PUBLIC_CACHE["full"])
-        full = _run_full_probe()
+        if _PUBLIC_CACHE["full"] is None:
+            full_cache["value"] = None
+        # The authenticated view is used by operators and the daily checker;
+        # its ingest counters must reflect the latest writes. Anonymous health
+        # remains cached for cheap load-balancer polling, while diagnostics and
+        # an explicit deep check always force a fresh probe.
+        full = (_cached_full_probe(fresh=True) if (deep and not _anonymous)
+                else _run_full_probe() if not _anonymous
+                else _cached_full_probe())
         _PUBLIC_CACHE["ts"] = time.time()
         _PUBLIC_CACHE["full"] = full
         if _anonymous:
@@ -1635,6 +1727,17 @@ def register_health_routes(app: FastAPI) -> None:
         if failed:
             return JSONResponse(body, status_code=503)
         return body
+
+    @app.get("/diagnostics")
+    def diagnostics(request: Request):
+        """Fresh full diagnostics; never use the anonymous health view."""
+        gate, authz = _resolve_authz(request)
+        # Diagnostics exposes paths, counts and configuration details. It is
+        # protected even on a zero-config loopback deployment; /health remains
+        # the intentionally public liveness surface.
+        if not authz:
+            raise HTTPException(status_code=401, detail="authentication required")
+        return _cached_full_probe(fresh=True)
 
 
     @app.get("/metrics")

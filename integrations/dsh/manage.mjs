@@ -213,7 +213,7 @@ async function main() {
     } }] })
     const block = `${begin}\n${rows.map(row => `- ${JSON.stringify(row)}`).join('\n')}\n${end}\n`
     const managed = `${base.trimEnd()}\n${block}`
-    const backupDir = path.join(dir, '.cache-backups', `${Date.now()}-${randomUUID()}`)
+    const backupDir = path.join(dir, '.aidumei-backups', `${Date.now()}-${randomUUID()}`)
     await mkdir(backupDir, { recursive: true, mode: 0o700 })
     for (const file of ['package.json', 'cordis.patch.yml', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
       if (await exists(path.join(dir, file))) await writeFile(path.join(backupDir, file), await readFile(path.join(dir, file)), { mode: 0o600 })

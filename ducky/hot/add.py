@@ -91,6 +91,10 @@ def _store_ingress(user_id, bank_id, messages_json, md, _full_text, text_preview
     # No-op for ordinary writes; never raises.
     from ducky.session_distill import record_summary_sources
     record_summary_sources(user_id, bank_id, md, _full_text)
+    # Keep the raw record but never promote a probe into facts or local vectors.
+    from ducky.write_policy import recall_exclusion_reason
+    if recall_exclusion_reason(_full_text, md):
+        return
 
     # 🐙 v16.0 Opus Octopod (opus八爪鱼): 写入前触发隐式冲突检测与消解
     try:
@@ -903,6 +907,10 @@ def register_add_routes(app: FastAPI) -> None:
             text_preview = _full_text[:120]
 
             mode = _write_mode()
+            # Probe-tagged turns stay durable as raw records, but must not
+            # spend an LLM call or create derived facts/core/vector entries.
+            from ducky.write_policy import recall_exclusion_reason
+            effective_infer = infer_flag and not recall_exclusion_reason(_full_text, md)
             use_async = async_flag and background_tasks is not None and mode not in ("local", "lite")
             run_batch = partial(_execute_batch, mem)
             if mode not in ("local", "lite"):
@@ -923,9 +931,9 @@ def register_add_routes(app: FastAPI) -> None:
                         mode, req.user_id, req.bank_id, messages_json, md))
                 if use_async:
                     return _dispatch_async(req, background_tasks, job_id, messages_json,
-                                           md, infer_flag, text_preview, run_batch, _finalize_and)
+                                           md, effective_infer, text_preview, run_batch, _finalize_and)
                 out = _run_pipeline(mem, req.user_id, messages_json, md,
-                                    bank_id=req.bank_id, infer=infer_flag)
+                                    bank_id=req.bank_id, infer=effective_infer)
                 return _finalize_and({**out, "infer": infer_flag})
 
             if use_async:

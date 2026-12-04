@@ -87,24 +87,30 @@ def check_capacity(memory, user_id: str, bank_id: str = DEFAULT_BANK_ID) -> dict
     合并删除（见 ``auto_merge_similar``）。改成按域后，单域部署（全部记忆都在
     default）的行为与 v19 逐字节一致，多域部署则各算各的。
     """
+    from ducky.capacity import capacity_state
+    scope = make_scope(user_id, bank_id)
     try:
-        all_mem = get_all_memories(memory, filters=vector_scope_filters(user_id, bank_id), limit=10000)
+        if getattr(memory, "supports_scope", False) is True and callable(getattr(memory, "count", None)):
+            total = memory.count(filters={"user_id": scope.user_id, "bank_id": scope.bank_id})
+            return capacity_state(total, MAX_CAPACITY, merge_threshold=CAPACITY_THRESHOLD)
+        all_mem = get_all_memories(memory, filters=vector_scope_filters(scope.user_id, scope.bank_id), limit=10000)
         results = all_mem.get("results", all_mem) if isinstance(all_mem, dict) else all_mem
-        results = [r for r in results if vector_item_in_bank(r, bank_id)] \
-            if isinstance(results, list) else results
-        total = len(results) if isinstance(results, list) else 0
-        pct = total / MAX_CAPACITY if MAX_CAPACITY > 0 else 0
-        return {
-            "total": total,
-            "max": MAX_CAPACITY,
-            "pct": round(pct, 3),
-            "needs_merge": pct >= CAPACITY_THRESHOLD,
-        }
+        if not isinstance(results, list):
+            raise ValueError("invalid_capacity_enumeration")
+        complete = len(results) < 10000 or (isinstance(all_mem, dict) and (
+            all_mem.get("has_more") is False or
+            isinstance(all_mem.get("total"), int) and all_mem["total"] == len(results)))
+        observed = sum(vector_item_in_bank(r, scope.bank_id) for r in results)
+        result = capacity_state(observed if complete else None, MAX_CAPACITY,
+                                merge_threshold=CAPACITY_THRESHOLD,
+                                reason="" if complete else "enumeration_completeness_unverified")
+        result["observed_count"] = observed
+        return result
     except MutationUncertain:
         raise
     except Exception as e:
-        logger.warning(f"容量检查失败: {e}")
-        return {"total": 0, "max": MAX_CAPACITY, "pct": 0, "needs_merge": False}
+        logger.warning("capacity measurement failed: %s", type(e).__name__)
+        return capacity_state(None, MAX_CAPACITY, reason="capacity_measurement_failed")
 
 
 def dedup_check(memory, user_id: str, new_text: str,

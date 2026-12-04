@@ -238,6 +238,9 @@ _F03_CONSOLIDATOR_ENV_VARS: frozenset[str] = frozenset((
     "AIDUMEI_LLM_DEGRADED_WARN_RATIO",
     # ducky/hot/health.py：授权 /health 的 git_sha 兜底来源（非 git 检出时才用；git HEAD 优先）
     "AIDUMEI_BUILD_SHA",
+    # scripts/public_history_preflight.py: owner-only release scan policy paths.
+    "AIDUMEI_HISTORY_SCAN_WORDLIST",
+    "AIDUMEI_PUBLIC_FIXTURE_MANIFEST",
     # ducky/session_distill.py：会话精华推理力度（f0.8+ C；默认 medium，off 不发送）
     "AIDUMEI_DISTILL_REASONING_EFFORT",
     # ducky/mem0_runtime.py：rerank 延迟治理（f0.8+ C）——送审裁剪、单次超时、每请求总预算、

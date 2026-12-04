@@ -30,6 +30,13 @@
  {
   "app": "root",
   "method": "GET",
+  "path": "/diagnostics",
+  "source": "ducky/hot/health.py",
+  "resource": "memory-or-instance-state"
+ },
+ {
+  "app": "root",
+  "method": "GET",
   "path": "/metrics",
   "source": "ducky/hot/health.py",
   "resource": "memory-or-instance-state"
@@ -82,6 +89,13 @@
   "path": "/health",
   "source": "ducky/hot/health.py",
   "resource": "authentication-or-liveness"
+ },
+ {
+  "app": "alias",
+  "method": "GET",
+  "path": "/diagnostics",
+  "source": "ducky/hot/health.py",
+  "resource": "memory-or-instance-state"
  },
  {
   "app": "alias",

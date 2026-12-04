@@ -325,8 +325,17 @@ def _full_report(health: dict[str, Any]) -> dict[str, Any]:
             f"（{llm.get('degraded')}/{llm.get('calls')} 次调用失败或等不到并发空位）")
     report["llm_degradation_24h"] = llm
     report["next_actions"] = _safe_next_actions(health, report["maintenance"], llm)
+    memory_capacity = probes.get("memory_capacity") or {"status": "unknown", "level": "unknown",
+                                                        "reason": "capacity_probe_unavailable"}
+    capacity_level = memory_capacity.get("level")
+    if capacity_level in {"warning", "critical"}:
+        warnings.append(f"memory_capacity_{capacity_level}: review exact user/bank counts and prepare a verified backup before manual consolidation.")
+    elif capacity_level == "unknown":
+        warnings.append("memory_capacity_unknown: no certified complete scoped count is available.")
+    report["next_actions"] = _safe_next_actions(health, report["maintenance"], llm)
     report.update({
         "capacity": {
+            "memories": memory_capacity,
             "facts_active_count": probes.get("facts_active_count"),
             "facts_watermark_effective": probes.get("facts_watermark_effective"),
             "wal_total_bytes": probes.get("wal_total_bytes"),

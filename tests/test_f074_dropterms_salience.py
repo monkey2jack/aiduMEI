@@ -47,20 +47,20 @@ def _run(hook, tmp_path, uid, exempt=None, env_file_exempt=None):
 @pytest.mark.parametrize("hook", [HOOK, CODEX_HOOK])
 def test_exempt_identity_keeps_its_own_memories(hook, tmp_path):
     assert "secret-box-01" in _run(hook, tmp_path, "dudu", exempt="dudu")
-    assert "secret-box-01" in _run(hook, tmp_path, "dudu", exempt=" agent-two | dudu ")   # 空格不影响
+    assert "secret-box-01" in _run(hook, tmp_path, "dudu", exempt=" xiaohou | dudu ")   # 空格不影响
 
 
 @pytest.mark.parametrize("hook", [HOOK, CODEX_HOOK])
 def test_other_identities_still_filtered(hook, tmp_path):
-    assert "secret-box-01" not in _run(hook, tmp_path, "agent-two", exempt="dudu")
+    assert "secret-box-01" not in _run(hook, tmp_path, "xiaohou", exempt="dudu")
     assert "secret-box-01" not in _run(hook, tmp_path, "dudu-x", exempt="dudu")       # 整词比对，不是前缀
     assert "secret-box-01" not in _run(hook, tmp_path, "dudu")                         # 默认空 = 全部过滤
 
 
 def test_cc_hook_reads_exempt_from_service_env(tmp_path):
     """CC 读线和过滤词一样能从服务 .env 兜底读豁免名单（生产就是这么配的）。"""
-    assert "secret-box-01" in _run(HOOK, tmp_path, "dudu", env_file_exempt="dudu|audit-test")
-    assert "secret-box-01" not in _run(HOOK, tmp_path, "agent-two", env_file_exempt="dudu|audit-test")
+    assert "secret-box-01" in _run(HOOK, tmp_path, "dudu", env_file_exempt="dudu|hark_test")
+    assert "secret-box-01" not in _run(HOOK, tmp_path, "xiaohou", env_file_exempt="dudu|hark_test")
 
 
 # ── ② salience 身份戳 ──────────────────────────────────────────────
@@ -95,13 +95,13 @@ def test_access_heals_default_stamp_but_never_steals(sal_db):
     now = time.time()
     c = sqlite3.connect(str(sal_db))
     c.execute("INSERT INTO salience (memory_id, salience, last_access, access_count, created_at, user_id) "
-              "VALUES ('a', 0.5, ?, 1, ?, 'default'), ('b', 0.5, ?, 1, ?, 'agent-two')", (now, now, now, now))
+              "VALUES ('a', 0.5, ?, 1, ?, 'default'), ('b', 0.5, ?, 1, ?, 'xiaohou')", (now, now, now, now))
     c.commit()
     c.close()
     sc.on_memory_accessed("a", user_id="dudu")
     sc.on_memory_accessed("b", user_id="dudu")
     assert _row(sal_db, "a") == ("dudu", "default", 2)                # default 戳改成检索方
-    assert _row(sal_db, "b")[0] == "agent-two"                          # 已有真实主人的不动
+    assert _row(sal_db, "b")[0] == "xiaohou"                          # 已有真实主人的不动
 
 
 @pytest.fixture
@@ -158,7 +158,7 @@ def test_relabel_script_dry_run_then_apply(sal_db, monkeypatch, tmp_path):
     c = sqlite3.connect(str(fts))
     c.execute("CREATE TABLE memories (id TEXT, content TEXT, user_id TEXT, bank_id TEXT)")
     c.executemany("INSERT INTO memories VALUES (?, '', ?, 'default')",
-                  [("m-xh", "agent-two"), ("m-two", "dudu"), ("m-two", "agent-two"), ("m-def", "default")])
+                  [("m-xh", "xiaohou"), ("m-two", "dudu"), ("m-two", "xiaohou"), ("m-def", "default")])
     c.commit()
     c.close()
     now = time.time()
@@ -172,11 +172,11 @@ def test_relabel_script_dry_run_then_apply(sal_db, monkeypatch, tmp_path):
 
     p = mod.plan()
     s = mod.summary(p)
-    assert s == {"rows_default": 5, "relabel_by_user": {"dudu": 1, "agent-two": 1},
+    assert s == {"rows_default": 5, "relabel_by_user": {"dudu": 1, "xiaohou": 1},
                  "orphans": 1, "ambiguous": 1, "owner_is_default": 1}
     assert _row(sal_db, "verbatim:5")[0] == "default"                 # dry-run 不改
     r = mod.apply(p)
     assert r["updated"] == 2 and os.path.exists(r["backup"])
-    assert _row(sal_db, "verbatim:5")[0] == "dudu" and _row(sal_db, "m-xh")[0] == "agent-two"
+    assert _row(sal_db, "verbatim:5")[0] == "dudu" and _row(sal_db, "m-xh")[0] == "xiaohou"
     assert _row(sal_db, "m-gone")[0] == "default"                     # 孤儿只报告，不删
     assert _row(sal_db, "m-two")[0] == "default"                      # 歧义不猜

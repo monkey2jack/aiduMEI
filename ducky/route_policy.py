@@ -26,6 +26,7 @@ GET /livez
 GET /readyz
 '''),
     **_routes('scope', 'read', '''
+GET /diagnostics
 POST /search
 POST /search_trace
 GET /recent

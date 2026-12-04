@@ -188,6 +188,41 @@ def _cloud_leg_first() -> bool:
     return native_kernel_active() or should_try_cloud()
 
 
+def _native_embedding_error(result):
+    # Read only the native provider marker. Candidate assembly stays outside breaker accounting.
+    return dict.get(result, "native_embedding_error") if isinstance(result, dict) else None
+
+
+def _run_cloud_probe(probe):
+    """Use a short budget until the first successful cloud response."""
+    from concurrent.futures import TimeoutError as FutureTimeout
+    from ducky.gear import cloud_unproven, record_cloud_success
+
+    if not cloud_unproven():
+        return probe()
+    budget = _cloud_probe_budget_sec()
+    future = _shared_probe_executor().submit(probe)
+    try:
+        return future.result(timeout=budget)
+    except FutureTimeout:
+        if not future.running() and not future.done():
+            # No network call started. Use the fallback without charging the breaker.
+            logger.warning("Cold-start cloud probe is queued; using the local fallback")
+            _set_recall_telemetry(vector_leg="local_fallback", error="probe queued (executor busy)",
+                                  degradation_reason="embedding_probe_queued")
+            return None
+
+        def credit_late_success(completed):
+            if completed.cancelled() or completed.exception() is not None:
+                return
+            if not _native_embedding_error(completed.result()):
+                record_cloud_success()
+
+        future.add_done_callback(credit_late_success)
+        # The caller charges this failure once. A late failure must not charge again.
+        raise TimeoutError(f"cloud probe exceeded cold-start budget {budget}s") from None
+
+
 def _fetch_vector_candidates(mem, query: str, user_id: str, bank_id: str,
                              cand_limit: int) -> list:
     """向量初步候选召回——f0.6.3 自 RecallEngine.search 拆出。
@@ -223,69 +258,36 @@ def _fetch_vector_candidates(mem, query: str, user_id: str, bank_id: str,
                         mem, query, filters=vector_scope_filters(user_id, bank_id),
                         limit=cand_limit)
 
-                # f0.5.1 冷启动速断：本进程云腿尚未成功过一次时，试探只给
-                # 短预算（COLD_BUDGET 秒）——预算内没回来按失败记账并就地落
-                # 本地腿，不再陪 mem0/网络的默认超时（可达十几秒）干等，宿主
-                # 6s 预算早已放弃，用户看到的就是「重启后前两轮失忆」。
-                # 预算只作用于「未证明健康」阶段；云腿成功一次后走原路径
-                # （零包装零开销）。探针跑在**进程级共享**的单线程执行器上：
-                # 超时后 shutdown(wait=False) 立即返回，迟到的探针结果由
-                # add_done_callback 记账（成功→record_cloud_success，下一
-                # 次请求受益；失败→record_failure，与超时账并合无冲突）。
-                from ducky.gear import cloud_unproven
-                if cloud_unproven():
-                    import concurrent.futures as _cf
-                    _budget = _cloud_probe_budget_sec()
-                    _ex = _shared_probe_executor()
-                    _fut = _ex.submit(_cloud_probe)
-                    try:
-                        raw_res = _fut.result(timeout=_budget)
+                raw_res = _run_cloud_probe(_cloud_probe)
+                if raw_res is not None:
+                    error = _native_embedding_error(raw_res)
+                    if error:
+                        record_cloud_failure(error)
+                        _set_recall_telemetry(vector_leg="fts_only", error=error, degradation_reason=error)
+                    else:
                         record_cloud_success()
-                    except _cf.TimeoutError:
-                        # f0.6 W-03（openchamber 审计 P1-1）双修：
-                        # ①记账去重——此前超时分支双路径记账（回调迟到
-                        #   失败一次 + raise 进外层 except 一次），一次
-                        #   超时 consec_failures +2，契约「3 连败熔断」
-                        #   2 个请求就触发。现在超时只由外层 except 记
-                        #   一次账，回调只处理「迟到成功」清零。
-                        # ②排队误判——单线程执行器上，前一个探针还挂着
-                        #   时后续探针只进队列从未启动（fut.running() 为
-                        #   False），它没产生任何关于云腿健康的事实，不
-                        #   记失败、只落本地腿。
-                        if not _fut.running() and not _fut.done():
-                            logger.warning(
-                                "冷启动探针排队未启动（执行器忙），本请求落本地腿不记云失败")
-                            _set_recall_telemetry(
-                                vector_leg="local_fallback",
-                                error="probe queued (executor busy)")
-                            raw_res = None
-                        else:
-                            _fut.add_done_callback(
-                                lambda f: (
-                                    record_cloud_success()
-                                    if f.done() and f.exception() is None
-                                    else None
-                                ) if f.done() else None)
-                            raise TimeoutError(
-                                f"cloud probe exceeded cold-start budget {_budget}s")
-                else:
-                    raw_res = _cloud_probe()
-                    record_cloud_success()
             except Exception as _cloud_exc:
                 record_cloud_failure(str(_cloud_exc))
                 logger.warning("云向量腿失败，本请求就地落本地腿: %s", str(_cloud_exc)[:120])
-                # 备胎自己也可能不在场（依赖未装/索引未建）——备胎再炸
-                # 就是干净的空手，绝不让 fallback 的异常反过来炸掉请求。
-                try:
-                    from ducky.dual_index import search_local
-                    raw_res = search_local(query, user_id, bank_id=bank_id, limit=cand_limit)
-                except Exception as _local_exc:
-                    logger.warning("本地腿也不可用（备胎空手）: %s", str(_local_exc)[:120])
-                    raw_res = []
+                raw_res = None
                 # 云失败原因留在遥测里：判语层要用它区分「备胎接住了」
                 # 与「云断且备胎空手」（后者必须仍判 degraded）。
                 _set_recall_telemetry(vector_leg="local_fallback",
-                                      error=str(_cloud_exc)[:120])
+                                      error=str(_cloud_exc)[:120],
+                                      degradation_reason=("embedding_probe_budget" if isinstance(_cloud_exc, TimeoutError)
+                                                          else "embedding_unavailable"))
+            if raw_res is None and last_recall_telemetry().get("vector_leg") == "local_fallback":
+                try:
+                    lexical = getattr(mem, "lexical_search", None)
+                    if callable(lexical):
+                        raw_res = lexical(query, filters=vector_scope_filters(user_id, bank_id), limit=cand_limit)
+                        _set_recall_telemetry(vector_leg="fts_only")
+                    else:
+                        from ducky.dual_index import search_local
+                        raw_res = search_local(query, user_id, bank_id=bank_id, limit=cand_limit)
+                except Exception as exc:
+                    logger.warning("Fallback unavailable: %s", type(exc).__name__)
+                    raw_res = []
         if isinstance(raw_res, dict):
             candidates = raw_res.get("results", []) or []
         elif isinstance(raw_res, list):
@@ -394,7 +396,7 @@ class RecallEngine:
         )
 
         elapsed = round((time.time() - t0) * 1000, 1)
-        logger.debug("🔎 [Engine] 召回完成 query='%s' returned=%d elapsed=%sms", query[:30], len(final), elapsed)
+        logger.debug("recall_complete query_len=%d returned=%d elapsed_ms=%s", len(query), len(final), elapsed)
         return final
 
 
