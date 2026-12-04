@@ -14,10 +14,22 @@ from __future__ import annotations
 
 import logging
 
+from fastapi import HTTPException, Query
+
+from ducky.api_models import (
+    ID_FIELD_MAX_CHARS,
+    QUERY_FIELD_MAX_CHARS,
+    SHORT_TEXT_MAX_CHARS,
+)
 from ducky.utils import (
     DEFAULT_USER_ID,
 )
-from ducky.bank_contract import DEFAULT_BANK_ID, normalize_bank_id
+from ducky.bank_contract import (
+    DEFAULT_BANK_ID,
+    BankScopeError,
+    make_scope,
+    normalize_bank_id,
+)
 from ducky.facts_recall import tenant_clause
 from ducky.hot.legacy_helpers import (
     _get_facts_conn,
@@ -74,6 +86,73 @@ def register_legacy_routes(app):
                 rows.append(item)
         return {"status":"ok","count":len(rows),"level":level_norm,"facts":rows,
                 "limit":_lim,"offset":_off,"truncated":truncated}
+
+
+    @app.post("/facts/add")
+    def add_fact(category: str = Query(default="general", max_length=SHORT_TEXT_MAX_CHARS),
+                 fact_key: str = Query(default="", max_length=SHORT_TEXT_MAX_CHARS),
+                 fact_value: str = Query(default="", max_length=QUERY_FIELD_MAX_CHARS),
+                 source: str = Query(default=DEFAULT_USER_ID, max_length=ID_FIELD_MAX_CHARS),
+                 agent_id: str = Query(default="", max_length=ID_FIELD_MAX_CHARS),
+                 user_id: str = Query(default=DEFAULT_USER_ID, max_length=ID_FIELD_MAX_CHARS),
+                 bank_id: str = Query(default=DEFAULT_BANK_ID, max_length=ID_FIELD_MAX_CHARS),
+                 caller_user_id: str = Query(default="", max_length=ID_FIELD_MAX_CHARS)):
+        """键级 upsert：调用方指定 (category, fact_key) 写入确定的事实。
+
+        #102：0.9.0 接口瘦身后 HTTP 面没有键级写入口，Hermes 内置记忆镜像
+        （``POST /facts/add?category=…&fact_key=…``）静默失效。键语义对齐
+        v0.9 之前的同名端点：唯一键
+        ``(agent_id, user_id, bank_id, category, fact_key)`` 冲突即覆盖，
+        **不走**相似度去重/合并——同键二次写入是同一事实的新版本；
+        未显式传 agent_id 时按旧端点规则从 source 推导（source 为默认
+        主人时落默认 agent），保证镜像写回的是原来那条行。
+        写入复用 ``federation.writer.write_fact``（dedup=False），谱系
+        （content_hash / version）、事件账本与 ``govern_fact_write`` 与
+        /add 管线同一条。
+        """
+        from ducky.scope_auth import require_scope_access
+        try:
+            scope = make_scope(user_id, bank_id)
+        except BankScopeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        require_scope_access(scope.user_id, caller_user_id,
+                             bank_id=scope.bank_id, action="write")
+
+        fact_key = (fact_key or "").strip()
+        fact_value = (fact_value or "").strip()
+        if not fact_key or not fact_value:
+            raise HTTPException(status_code=400,
+                                detail="fact_key 和 fact_value 不能为空")
+        # 调用方错误（注入/超长）回 4xx；落库故障回 5xx，不把 SQL 细节
+        # 交给调用方——否则插件的重试分类会把服务端故障当成永久拒收。
+        from ducky.security.injection_guard import validate_and_sanitize_memory_content
+        for field_name, value in (("category", category), ("fact_key", fact_key),
+                                  ("fact_value", fact_value), ("source", source),
+                                  ("agent_id", agent_id)):
+            if value:
+                safe, _clean, rejection = validate_and_sanitize_memory_content(value)
+                if not safe:
+                    raise HTTPException(status_code=400,
+                                        detail=f"{field_name} rejected: {rejection}")
+
+        from ducky.federation.schema import DEFAULT_AGENT
+        effective_agent = (agent_id or "").strip()
+        if not effective_agent:
+            src = (source or "").strip()
+            effective_agent = src if (src and src != DEFAULT_USER_ID) else DEFAULT_AGENT
+
+        from ducky.federation.writer import write_fact
+        result = write_fact(
+            category, fact_key, fact_value,
+            source=source, agent_id=effective_agent,
+            user_id=scope.user_id, bank_id=scope.bank_id,
+            dedup=False,
+        )
+        if result.get("status") != "ok":
+            logger.error("键级事实写入失败（%s/%s）: %s", category, fact_key,
+                         result.get("detail"))
+            raise HTTPException(status_code=500, detail="fact write failed")
+        return result
 
 
     @app.get("/facts/categories")

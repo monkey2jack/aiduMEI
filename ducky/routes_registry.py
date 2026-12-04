@@ -34,6 +34,7 @@ logger = logging.getLogger("aiduMEM.RoutesRegistry")
 FLAT_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/health"), ("GET", "/livez"), ("GET", "/readyz"), ("GET", "/diagnostics"), ("GET", "/metrics"),
     ("GET", "/api/core-memory"), ("POST", "/search"), ("POST", "/add"),
+    ("POST", "/facts/add"),
     ("POST", "/session/distill"), ("POST", "/update"), ("POST", "/delete"),
 })
 

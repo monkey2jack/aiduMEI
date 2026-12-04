@@ -52,6 +52,11 @@ WRITE_ROUTE_MODELS: Dict[str, str] = {
 
 # 无 JSON body 模型的写路由（标量/query/form 参数，受 URL 长度天然约束）。
 WRITE_ROUTES_SCALAR = {
+    # #102 键级 upsert：query 标量入参（兼容旧故障镜像调用方），自由文本
+    # 字段由 Query(max_length=…) 按 query 口径限长（fact_value ≤ 10,000，
+    # 与 /search 的 query 同一预算），见 ducky/hot/legacy_routes.py；
+    # 本台账扫的是 Pydantic 正文字段，query 参数由该处 Query 约束兜底。
+    "/facts/add",
     # v21.2.0 会话精华：纯提炼端点，入参只有三个标量 id，无自由文本载荷
     "/session/distill",
     "/config/_speed",

@@ -51,6 +51,13 @@
  {
   "app": "root",
   "method": "POST",
+  "path": "/facts/add",
+  "source": "ducky/hot/legacy_routes.py",
+  "resource": "memory-or-instance-state"
+ },
+ {
+  "app": "root",
+  "method": "POST",
   "path": "/search",
   "source": "ducky/hot/search.py",
   "resource": "memory-or-instance-state"

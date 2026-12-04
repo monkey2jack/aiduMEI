@@ -50,6 +50,7 @@ GET /write-policy/verdicts
 '''),
     **_routes('scope', 'write', '''
 POST /add
+POST /facts/add
 POST /tombstone/restore
 POST /opinions/set
 POST /update
