@@ -57,7 +57,7 @@ def ck(tmp_path, monkeypatch):
         ("偏好", "茶", "普洱", "u1", "u1", "default", 0, None, "7"),             # 已被取代 → 过时,不算冲突
         ("pattern_metric", "30秒", "看门狗 30 秒", "u1", "u1", "default", 0, None, None),
         ("pattern_metric", "30秒", "每 30 秒写一次", "u1", "u1", "default", 0, None, None),  # 度量键天生多值
-        ("住址", "城市", "杭州", "u1", "u1", "default", 0, "2020-01-01", None),   # 已失效
+        ("住址", "城市", "青岚市", "u1", "u1", "default", 0, "2020-01-01", None),   # 已失效
         ("偏好", "咖啡", "手冲", "u2", "u2", "default", 0, None, None),          # 别的租户
         ("偏好", "咖啡", "冷萃", "u1", "u1", "default", 1, None, None),          # 已归档
     ])

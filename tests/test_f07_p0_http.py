@@ -29,4 +29,4 @@ def test_delete_erases_everywhere_but_restorable_tombstone(kernel):
     assert out["update_status"] == 200 and out["facts_new_value"] and not out["facts_old_value"]
     if kernel == "native":
         assert out["bob_update"] == 200 and out["bob_delete"] == "committed"
-        assert out["persona_rows"] == [["alice", "alice 的人设:医生,住在杭州"]]   # bob 只动了自己的行
+        assert out["persona_rows"] == [["alice", "alice 的人设:医生,住在青岚市"]]   # bob 只动了自己的行

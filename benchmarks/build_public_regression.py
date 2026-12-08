@@ -5,6 +5,7 @@
 让任何人都能复现判分器与内核行为;两套集合的分数不可互相比较。
 
 用法:python -m benchmarks.build_public_regression --out FILE
+     公开导出树首次推送前，运行 --check FILE，只读核对全部语料和问句。
      发布公开仓时(f0.7 P2-5):在导出树里 --out benchmarks/regression_v3.json --replace-real,
      再用虚构集重录 regression_v3_baseline*.json。私有仓里不许覆盖真实集,所以不带 --replace-real 时拒写该路径。
 """
@@ -158,9 +159,21 @@ def build() -> dict:
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="公开版虚构回归集生成器")
-    ap.add_argument("--out", required=True)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--out")
+    mode.add_argument("--check", type=Path, help="只读核对公开回归集与确定性生成器是否一致")
     ap.add_argument("--replace-real", action="store_true", help="允许覆盖 benchmarks/regression_v3.json(只在公开导出树里用)")
     a = ap.parse_args(argv)
+    if a.check is not None:
+        if a.replace_real:
+            ap.error("--check cannot be combined with --replace-real")
+        try:
+            candidate = json.loads(a.check.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            ap.exit(1, "Public regression fixture is missing or invalid.\n")
+        if candidate != build():
+            ap.exit(1, "Public regression fixture differs from the synthetic reference.\n")
+        return 0
     out = Path(a.out).resolve()
     if out == OUT.resolve() and not a.replace_real:
         raise SystemExit("拒绝覆盖真实回归集 regression_v3.json;公开导出时加 --replace-real")

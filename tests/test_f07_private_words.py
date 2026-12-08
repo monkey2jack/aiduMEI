@@ -36,5 +36,6 @@ def test_tracked_files_contain_no_private_words():
             text = p.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue
-        hits += [f"{rel}: {w}" for w in words if w in text]
+        if any(w in text for w in words):
+            hits.append(rel)
     assert not hits, "私人名词进了仓库：\n" + "\n".join(hits[:20])

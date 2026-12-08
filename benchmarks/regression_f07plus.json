@@ -40,7 +40,7 @@
     {"id": "fg-10", "category": "forget_no_resurrect", "text": "我车库的门禁码提示是蓝色鲸鱼", "query": "门禁码 提示", "exact": "蓝色鲸鱼", "rule": "蓝色鲸鱼"},
 
     {"id": "sp-01", "category": "supersede_old", "old": "默认端口是 8767", "new": "默认端口改成 8780 了", "expect": "supersede"},
-    {"id": "sp-02", "category": "supersede_old", "old": "我住在杭州", "new": "我现在住在东京", "expect": "supersede"},
+    {"id": "sp-02", "category": "supersede_old", "old": "我住在青岚市", "new": "我现在住在东京", "expect": "supersede"},
     {"id": "sp-03", "category": "supersede_old", "old": "我喜欢喝冰美式", "new": "我不喜欢喝冰美式了，胃受不了", "expect": "supersede"},
     {"id": "sp-04", "category": "supersede_old", "old": "我的邮箱是 lin@example.com", "new": "我的邮箱改成 lin.new@example.com", "expect": "supersede"},
     {"id": "sp-05", "category": "supersede_old", "old": "周报的截止时间是周五下午", "new": "周报的截止时间改为周四晚上", "expect": "supersede"},

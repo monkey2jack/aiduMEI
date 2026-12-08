@@ -29,7 +29,7 @@ def test_trigger_words_alone_do_not_pair_memories(new, old):
 
 @pytest.mark.parametrize("new,old,kind", [
     ("默认端口改成 8780 了", "默认端口是 8767", "value_change"),
-    ("我现在住在东京", "我住在杭州", "value_change"),
+    ("我现在住在东京", "我住在青岚市", "value_change"),
     ("我不喜欢喝冰美式了，胃受不了", "我喜欢喝冰美式", "negation"),
     ("我的常用语言是中文", "用户的常用语言可能是英语", "value_change"),
     ("测试机的数据盘不是 /data 了", "测试机的数据盘是 /data", "negation"),

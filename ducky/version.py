@@ -9,7 +9,7 @@ v20.4.1a 起不再双写（四方外审 Sonnet #4：version.py 曾长达 1693 �
 实际变成第二份变更日志，与 CHANGELOG 互为腐化源）。
 
 v0.9.1 (f0.9+ · 2026-11-22 · 正式适配 pi + 召回体验收敛)
-    当前维护树计数 (2026-12-04, 版本不变): 用例总数 4865 → 5065 (行为 4399 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
+    当前维护树计数 (2026-12-08, 版本不变): 用例总数 5065 → 5067 (行为 4401 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
     发布时收集数 4855 → 4865（本版 = 行为 4233 + 脚本/钩子 486 + 守卫 146；另有 23 项 pi Node 行为测试）。
     1. 正式适配 pi（第六个一等宿主）：integrations/pi/ 原生 index.ts 覆盖 before_agent_start 召回、agent_settled 持久写入、session_shutdown 萃取与摘要再落库；manage.mjs 提供 install/check/uninstall。
     2. 持久 outbox、幂等回执、原子写入、重试、held 留证、重启续传与工作区白名单；不读取项目 .env，不自动部署到当前 pi。
@@ -29,7 +29,7 @@ v0.9.0 (f0.9 · 2026-11-19 · OpenChamber 正式适配 · 公开翻牌)
     5. 萃取线：service 空闲 2 分钟 → /session/distill（keepRunning 常驻）。
     6. manage.mjs：install（API 健康预检 + plugin 落位 + config 写入）/ check（四查）/ uninstall（保留记忆数据与 spool）。
     7. 轻量纪律：52KB 源码、零运行时依赖。
-    8. 验收：lab-node 全量 pytest 4787 passed / 0 failed；Windows 真机（windows-host, OpenChamber 2.7.2 / OpenCode 2.3.0）写入暗号 → 跨会话召回；integrations/claude-code/ 与杭州生产 md5 逐字节一致。
+    8. 验收：全量 pytest 4787 passed / 0 failed；Windows 完成跨会话召回，CC 集成脚本已核验一致。
     9. CC/Codex/Hermes/DSH 既有接入保持原有语义；归并实验仍默认关闭。
     10. 版本三方对齐：SERVICE_VERSION 0.9.0（pyproject.toml / manifest.json / integrations/openchamber/package.json 同步），FULL_VERSION f0.9.0，公开 Tag/Release 翻牌为 f0.9（LINEAGE 0.9.0 行对外列记 f0.9）。
     11. ducky/env_registry.py、README.md、README_EN.md 与 CHANGELOG.md 同步 OpenChamber 接入文档与兼容记录。
@@ -216,12 +216,8 @@ v0.6.4 (对外 f0.6 双轨 · 一期 f0.6+:记忆内核可换层+黄金集守卫
        占位（expected_ids 为计划 id），此刻接真打分=假绿灯；第五关钉的是
        「集合健全（200 条/五类各 40/id 形态/查重）+判分器契约冒烟（照抄
        答案应满分+缺键必红）」。真实语料回填=f0.6++ WP7（生产宿主域金标准）。
-    3. 宿主真实联调（WP3）：钩子真身三钩定位（inject/ingest/萃取线挂
-       /data/home/.claude/settings.json）；真实 cc transcript 形态走通读写
-       闭环（注入昨晚真实话题命中；真落库 id327-330 含 camelCase sessionId
-       与 cc- 前缀双拼坑各一）；联调数据 5 点全部服务端正式 /delete 清零
-       （verbatim/search 双零残留）。hook 黑盒止损点：手喂空 {}=法定降级
-       出口非缺陷，以 selftest 与真 payload 为准。
+    3. 宿主联调（WP3）：验证注入、写入与萃取钩子，确认新写入内容可召回，
+       联调数据已清场。空输入和真实会话载荷分别按各自契约验收。
     4. 版本对齐：SERVICE_VERSION 0.6.4, FULL_VERSION f0.6.4（LINEAGE 0.6.4 行 full 列=f0.6+，2026-10-25 维护者验收翻牌）；
        PUBLIC_RELEASE_VERSION 保持 f0.6——公开 Tag 翻牌权在维护者：一期
        验收后大仓翻 f0.6+（维护者 2026-10-25 钦定节奏：一期 f0.6+、二期

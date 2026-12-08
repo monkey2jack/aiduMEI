@@ -111,8 +111,8 @@ def test_layers(text, layer):
 
 
 def test_condition_is_extracted():
-    c = wp.extract_condition("周末和老婆去杭州的时候我喜欢住湖边")
-    assert c == {"occasion": ["周末"], "place": ["杭州"], "people": ["老婆"]}
+    c = wp.extract_condition("周末和老婆去青岚市的时候我喜欢住湖边")
+    assert c == {"occasion": ["周末"], "place": ["青岚市"], "people": ["老婆"]}
 
 
 def test_source_direct_vs_inferred():
@@ -132,7 +132,7 @@ def test_source_direct_vs_inferred():
 
 @pytest.mark.parametrize("new,old,kind", [
     ("默认端口改成 8780 了", "默认端口是 8767", "value_change"),
-    ("我现在住在东京", "我住在杭州", "value_change"),
+    ("我现在住在东京", "我住在青岚市", "value_change"),
     ("我不喜欢喝冰美式了，胃受不了", "我喜欢喝冰美式", "negation"),
     ("用户可能不喜欢早上开会", "我喜欢早上开会", "negation"),
     ("我的常用语言是中文", "用户的常用语言可能是英语", "value_change"),

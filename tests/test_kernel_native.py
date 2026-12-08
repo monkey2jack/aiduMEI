@@ -30,7 +30,7 @@ def _texts(res):
 
 def test_add_search_update_delete_roundtrip(mem):
     a = mem.add("aiduMEI 的生产端口是 8767", user_id="u", metadata={"_origin_session_id": "s1"})["results"][0]["id"]
-    mem.add("用户喜欢在杭州喝咖啡", user_id="u", metadata={"_origin_session_id": "s1"})
+    mem.add("用户喜欢在青岚市喝咖啡", user_id="u", metadata={"_origin_session_id": "s1"})
     hit = mem.search("aiduMEI 端口", filters={"user_id": "u"}, top_k=2)["results"][0]
     assert hit["id"] == a and 0 < hit["score"] <= 1 and hit["score_details"]["bm25_rank"] == 1
     mem.update(a, "aiduMEI 的生产端口改为 8777")

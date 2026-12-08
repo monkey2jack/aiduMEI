@@ -65,7 +65,7 @@ out["facts_old_value"] = "上海" in facts
 if sys.argv[1] == "native":
     from ducky.mem0_runtime import get_memory
     nm = get_memory()
-    nm.insert("core::persona", "alice 的人设:医生,住在杭州", user_id="alice", metadata={"bank_id": "default"},
+    nm.insert("core::persona", "alice 的人设:医生,住在青岚市", user_id="alice", metadata={"bank_id": "default"},
               vector=[], history=False)
     nm.insert("core::persona", "bob 的人设:律师,住在上海", user_id="bob", metadata={"bank_id": "default"},
               vector=[], history=False)

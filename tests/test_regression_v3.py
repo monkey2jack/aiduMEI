@@ -7,15 +7,42 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
 import pytest
 
-from benchmarks import regression as R
+from benchmarks import build_public_regression, regression as R
 
 DATA = R.load_cases()
 CASES = DATA["cases"]
+
+
+
+def test_public_export_rejects_one_replaced_query(tmp_path, capsys):
+    target = tmp_path / "fixture.json"
+    data = build_public_regression.build()
+    target.write_text(json.dumps(data), encoding="utf-8")
+    assert build_public_regression.main(["--check", str(target)]) == 0
+
+    data["cases"][0]["query"] = "synthetic privacy sentinel"
+    before = json.dumps(data)
+    target.write_text(before, encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        build_public_regression.main(["--check", str(target)])
+    assert error.value.code == 1
+    assert "synthetic privacy sentinel" not in capsys.readouterr().err
+    assert target.read_text(encoding="utf-8") == before
+
+
+def test_public_github_checkout_contains_only_generated_regression():
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    if event["repository"]["private"] is False:
+        target = Path(__file__).resolve().parents[1] / "benchmarks" / "regression_v3.json"
+        build_public_regression.main(["--check", str(target)])
 
 
 def test_set_shape():
@@ -42,7 +69,6 @@ def test_no_sensitive_residue():
     通用模式写在这里;私有名词表不入仓(f0.7 P2-5),经环境变量 AIDUMEI_SCAN_WORDS('词一|词二')
     或未入仓的 benchmarks/.scan_words(一行一个词)追加。
     """
-    import os
     blob = json.dumps(DATA, ensure_ascii=False)
     pat = (r"(?<![\d.])100\.\d+\.\d+\.\d+|prod_owner|"
            r"tskey-|sk-[A-Za-z0-9]{12}|ghp_|(?<!\d)1[3-9]\d{9}(?!\d)|\bo[ucm]_[A-Za-z0-9]{8,}")
@@ -53,7 +79,8 @@ def test_no_sensitive_residue():
     extra = [re.escape(w.strip()) for w in words if w.strip()]
     if extra:
         pat += "|" + "|".join(extra)
-    assert not re.findall(pat, blob)
+    if re.search(pat, blob):
+        pytest.fail("Regression fixture contains a restricted pattern", pytrace=False)
 
 
 class _Fake:

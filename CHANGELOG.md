@@ -1,7 +1,7 @@
 # aiduMEI 版本演进史
 
 ## v0.9.1 (f0.9+ · 2026-11-22 · 正式适配 pi + 召回体验收敛 · 公开翻牌)
-> 当前维护树计数 (2026-12-04, 版本不变): 用例总数 4865 → 5065 (行为 4399 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
+> 当前维护树计数 (2026-12-08, 版本不变): 用例总数 5065 → 5067 (行为 4401 + 脚本/钩子 519 + 守卫 147; pytest --collect-only 实收, 不代表全套通过).
 
 - 同版维护：重排低分与本次查询的向量、词面双重首位证据冲突时，保留原复合分并显式标记 `_rerank_evidence_conflict`；真实重排低分仍保留，普通候选继续融合和过滤，不调整部署阈值。此保守规则需同源质量实测，不表示模型意见已被证实错误。
 
@@ -27,13 +27,13 @@
 - **萃取线**：service 空闲 2 分钟 → `/session/distill`（`keepRunning` 常驻）。
 - **manage.mjs**：install（API 健康预检 + plugin 落位 + config 写入）/ check（plugin+config+API+scope 四查）/ uninstall（保留记忆数据与 spool）。
 - **轻量纪律**：52KB 源码、零运行时依赖（plugin 在 OpenCode 内 bare import、service 由 OpenChamber 以精简环境拉起）。
-- CC/Codex/Hermes/DSH 既有接入保持原有语义（`integrations/claude-code/` 与杭州生产 md5 逐字节一致）；归并实验仍默认关闭。
+- CC/Codex/Hermes/DSH 既有接入保持原有语义，CC 集成脚本已核验一致。归并实验仍默认关闭。
 - 版本三方对齐：SERVICE_VERSION 0.9.0（pyproject.toml / manifest.json / integrations/openchamber/package.json 同步），FULL_VERSION f0.9.0，公开 Tag/Release 翻牌为 **f0.9**（LINEAGE 0.9.0 行对外列记 f0.9）。
 - `ducky/env_registry.py`、`integrations/openchamber/README.md`、`README.md` 与 `README_EN.md` 同步 OpenChamber 接入文档、版本横幅与兼容记录；两份 README 的「本版变化」改为 f0.9（OpenChamber 三线说明 + 一条命令接入示例），「接入面」表补 DeepSeek Harness 与 OpenChamber 两行（含各自 manage.mjs 接法与批准入口），「接宿主并验证」补 OpenChamber 用户特例段（不走 `connect_host.py`）。
 
 ## v0.8.3 (f0.8++ · 2026-11-18 · 正式适配 DeepSeek Harness · 公开翻牌)
 
-> **用例总数 4806 → 4818**（行为 4186 + 脚本/钩子 486 + 守卫 146，pytest --collect-only 实测，scripts/count_test_kinds.py 可复算）。全量回归 4804 passed / 14 skipped / 0 failed（2026-11-18，summer）。
+> **用例总数 4806 → 4818**（行为 4186 + 脚本/钩子 486 + 守卫 146，pytest --collect-only 实测，scripts/count_test_kinds.py 可复算）。全量回归 4804 passed / 14 skipped / 0 failed（2026-11-18）。
 
 - **本版头号变更：正式适配 DeepSeek Harness（DSH 0.2.2-rc.3），aiduMEI 的第四个一等宿主**（继 Claude Code、Codex、Hermes 之后）。新增独立 `integrations/dsh/`：`index.mjs`（原生 Cordis 插件）、`manage.mjs`（安装/检查/卸载）、`cli.mjs`、`mcp-stdio.py`（stdio MCP）与 `README.md`，Windows / Linux / macOS 三平台可用，提供首步召回、真实用户轮次写入、空闲会话萃取与 stdio MCP。
 - **Windows 真机全链路验收**：native DSH host-smoke PASS（5 会话 × 3 turn、recallSeen、MCP 回路、install/check/uninstall）+ 故障注入 PASS（断网续传 / 取消保序 / 丢 ack 不重放）。Windows 本地独立部署 aiduMEI + DSH 全流程实测：写入暗号 → 跨会话召回正确答案。
@@ -237,7 +237,7 @@ f0.7.3 上线后真实会话里查出的两处身份口径问题。
 
 - **记忆内核可换层 `ducky/memory_kernel/`（WP1，行为逐字不变）**：契约（结构钉住，native 落地时升 ABC）+ 注册表 + mem0 实现 + native stub。**mem0 实现转调现 `get_memory` 真身**——同锁/同补丁/同 journal/同 sys 单例，零语义分叉。`AIDUMEI_MEMORY_KERNEL` 选实现：未知值 **fail-fast**、planned（native）如实抛 KernelNotImplemented **绝不静默回退**。AST 守卫盲扫直 import mem0 绕过点，白名单 5 项逐条带理由只减不增（当场抓出 mem0_patches/mutation_journal/tombstone×2 四个存量点全部登记）。台账同步：env_registry 登 AIDUMEI_MEMORY_KERNEL；logger 契约 103→106（+aiduMEM.memory_kernel×3）。**27 文件全量 import 迁移留在 f0.6++ 与 native 同车**——一期只立接口+守卫+样板，防臃肿纪律。
 - **黄金集守卫 + push_gate 第五关（WP2）**：gate 新增独立 goldenset 步（秒级零 token）。**如实边界**：v1 语料 200 条仍是种子占位（expected_ids 为计划 id），此刻接真打分=假绿灯——第五关钉「集合健全（五类各 40/查询查重/id 形态）+判分器契约冒烟（照抄答案应满分+缺键必红）」，真实语料回填=f0.6++ WP7（生产宿主域金标准）。
-- **宿主真实联调（WP3，维护者钦定最高优先）**：钩子真身定位成功（`/data/home/.claude/settings.json` 三钩子：UserPromptSubmit→inject 读线 / Stop→ingest 写线 / SessionEnd→萃取线）；以真实 cc transcript 形态走通 **读线（注入昨晚真实话题命中）**、**写线（真 transcript 落库 id327-330，含 camelCase sessionId 勘误与 cc- 前缀双拼坑各一）**、读写闭环（inject 命中刚写入 2 处）；联调数据 5 个点全部服务端正式 /delete 清零（verbatim 残留 0、search 残留 0）。hook 黑盒调试止损点：手喂空 `{}`=法定降级出口非缺陷，以 selftest 与真 payload 为准。
+- **宿主联调（WP3）**：验证 UserPromptSubmit 注入、Stop 写入和 SessionEnd 萃取，确认新写入内容可召回、测试数据清场完成。空输入和实际会话载荷分别按各自契约验收。
 - **版本对齐**：包版本 `0.6.4`（`pyproject.toml` / `manifest.json` 同步），LINEAGE 0.6.4 行 full 列=**f0.6+**（2026-10-25 维护者验收翻牌，Tag/Release 已发）；**版本节奏维护者钦定：二期=f0.6++、毕业三达标才议 f0.7**。
 
 ## v0.6.3 (对外 f0.6 双轨 · ASGI 端口 flaky 根治 / 召回主链拆分 · 2026-10-23)
@@ -315,7 +315,7 @@ f0.7.3 上线后真实会话里查出的两处身份口径问题。
 - **SessionEnd 萃取线后台化**：Codex 的 SessionEnd 超时上限 3s 且**始终同步**（`async:true` 无效），萃取真源内部 setsid 后台化、本层 <100ms 返回，提炼在后台完成，不阻塞宿主退出。
 - **hook 信任门槛（最大静默失败源）**：Codex 非 managed hook 必须在 TUI `/hooks` 审阅并 trust 才运行，未信任时**静默不执行**——探针全绿但记忆不进。无头场景（aiduCAT bridge / CI / cron）没有 TUI，须由宿主在 `codex exec` 传 `--dangerously-bypass-hook-trust`；实测该开关写进 `config.toml` **不生效**，只有 CLI flag 有效（0.163.0）。
 - **aiduCAT 宿主侧适配**：`profile-schema.ts` 新增 `codex.bypassHookTrust`，`argv.ts` 据此自动追加 `--dangerously-bypass-hook-trust`，`adapter.ts` / `agent-runtime.ts` 贯通，`codex-argv.test.ts` 补 2 条回归；tsc 干净、单测通过、`pnpm build` 完成。profile 里设 `codex.bypassHookTrust=true` 即可，无需手改 argv。
-- **本机接线与端到端验收**：`/data/home/.codex/hooks.json` 挂载三线，并修复此前损坏的 `[mcp_servers.aidumei]`（改用 venv python + `mcp_server.py` + env token/user）。实测记忆沉淀带 `metadata._origin_session_id=codex-*`，萃取线 distill 日志 `source` 计数命中（session-id 逐字一致），仅因 turn 数未达阈值而跳过——符合预期，非失败。
+- **接线与端到端验收**：配置三条宿主钩子与 MCP 服务。确认写入携带会话来源，未达到轮数阈值时萃取按预期跳过。
 - **文档**：新增 `integrations/codex/README.md`（安装 / 与 cc 版差异 / 验收 / 回滚），`integrations/INTEGRATION_GUIDE.md` 补「接入 Codex CLI」段与 Codex 回滚块，`README.md` 接入面表与三线对照表补 Codex CLI 行。
 
 ## v0.4.0.post2（对外 f0.4++ · 2026-10-16）
