@@ -60,7 +60,7 @@ class _Stub:
                                 "user_id": "alice", "bank_id": "work",
                                 "metadata": {"kind": "session_distill"}}
                 else:
-                    response = {"status": "ok"}
+                    response = {"status": "ok", "action": "direct"}
                 payload = json.dumps(response).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -188,15 +188,20 @@ def test_background_job_writes_a_durable_timestamped_log(tmp_path):
                          AIDUMEM_HOOK_QUIET="1"))
         assert proc.returncode == 0, proc.stderr
         log = tmp_path / "logs" / "aidumem-distill.log"
-        assert stub.wait_for(lambda: log.exists() and log.read_text(
-            encoding="utf-8").strip()), "后台作业没有留下任何诊断"
-        line = log.read_text(encoding="utf-8").strip().splitlines()[-1]
+        def completed():
+            if not log.exists():
+                return False
+            return any(row.get("phase") == "add" and row.get("result") == "confirmed"
+                       for row in (json.loads(line) for line in log.read_text().splitlines()))
+
+        assert stub.wait_for(completed), "background job did not record completed storage"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
     finally:
         stub.close()
-    import re
-    assert re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ", line), (
-        f"日志行没有时间戳，事后无法与宿主事件对齐：{line!r}")
-    assert "ok" in line, f"成功路径没有写回执：{line!r}"
+    from datetime import datetime
+    assert [row["result"] for row in rows] == ["received", "started", "summary_ready", "confirmed"]
+    assert all(datetime.fromisoformat(row["ts"]).utcoffset().total_seconds() == 0 for row in rows)
+    assert len({row["session_hash"] for row in rows}) == 1
 
 
 def test_background_mode_does_not_keep_the_host_stdin_pipe(tmp_path):

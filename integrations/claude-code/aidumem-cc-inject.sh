@@ -35,6 +35,8 @@
 #   - 召回即数据（f0.7 P1-1，外审 sesame F-02）：注入的记忆一律装进带一次性 nonce 的
 #     [DATA:…] 围栏，正文里伪造的边界记号先中和；模型看到的是「被记录的话」，不是指令
 set -uo pipefail
+umask 077
+export AIDUMEI_RECEIPT_SCRIPT="${BASH_SOURCE[0]}"
 # f0.7 P3：新前缀别名（connect_host 写 AIDUMEI_URL；AIDUMEM_URL 设了仍优先）
 if [ -z "${AIDUMEM_URL:-}" ] && [ -n "${AIDUMEI_URL:-}" ]; then export AIDUMEM_URL="$AIDUMEI_URL"; fi
 
@@ -244,7 +246,11 @@ RECALL=$(AIDUMEI_HOOK_QUERY="$PROMPT" AIDUMEI_HOOK_TOKEN="$AIDUMEM_API_TOKEN" \
   AIDUMEI_HOOK_URL="$AIDUMEM_URL" AIDUMEI_HOOK_UID="$_uid" AIDUMEI_HOOK_BID="$_bid" \
   AIDUMEI_HOOK_SESSION="$_sid" \
   python3 -c '
-import json, os, sys, urllib.request
+import datetime, hashlib, json, os, sys, urllib.request
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["AIDUMEI_RECEIPT_SCRIPT"]).resolve().parents[1]))
+from hook_receipts import receipt as write_receipt, add_result
+sid = os.environ.get("AIDUMEI_HOOK_SESSION", "")
 q = os.environ.get("AIDUMEI_HOOK_QUERY", "")
 url = os.environ.get("AIDUMEI_HOOK_URL", "")
 tok = os.environ.get("AIDUMEI_HOOK_TOKEN", "")
@@ -262,21 +268,34 @@ req = urllib.request.Request(url.rstrip("/") + "/search", data=body, headers=hea
 try:
     with urllib.request.urlopen(req, timeout=12) as r:
         d = json.loads(r.read())
-    for item in (d.get("results") or [])[:3]:
+    verdict = d.get("recall_verdict")
+    safe_verdict = verdict if verdict in ("found", "not_found", "degraded") else "unknown"
+    items = d.get("results", [])
+    if not isinstance(items, list):
+        raise ValueError("invalid results")
+    lines = []
+    for item in items[:3]:
         m = item.get("memory") if isinstance(item, dict) else str(item)
         # f0.7+ 原则 3：推断出来的（会话精华等）标明，别当成本人原话
         tag = "（推断）" if isinstance(item, dict) and item.get("inferred") else ""
-        print("· " + tag + " ".join(str(m or item).split())[:300])
+        lines.append("· " + tag + " ".join(str(m or item).split())[:300])
     # f0.5（fork 审计 F06）：降级照实透出——灯坏了不能冒充「没有记忆」。
     # 服务端契约：recall_verdict=degraded 时 results 不完整，degraded 列表
     # 载明哪个组件出了问题。静默失败是本 hook 的纪律，但「静默」只许用于
     # 连不上（网络层）；服务端明说了召回异常，就必须让宿主知道。
     if d.get("recall_verdict") == "degraded" or d.get("degraded"):
         parts = d.get("degraded") or []
-        detail = ", ".join(str(p) for p in parts[:3]) if isinstance(parts, list) else str(parts)
-        print("!note:⚠ [aiduMEI·检索降级: " + (detail or "部分组件异常") + "；以下结果不完整，不代表没有相关记忆]")
-except Exception:
-    pass' 2>/dev/null)
+        allowed = ("vector unavailable", "embedding_unavailable", "embedding_disconnect", "embedding_timeout",
+                   "vector_search_failed", "rerank_timeout", "rerank_unavailable")
+        detail = ", ".join(p for p in parts[:3] if p in allowed) if isinstance(parts, list) else ""
+        lines.append("!note:⚠ [aiduMEI·检索降级: " + (detail or "部分组件异常") + "；以下结果不完整，不代表没有相关记忆]")
+    write_receipt("inject", "search", safe_verdict, sid)
+    for line in lines:
+        print(line)
+except Exception as exc:
+    write_receipt("inject", "search", "request_failed", sid, error_type=type(exc).__name__)
+
+' 2>/dev/null)
 
 # ── 组装注入（f0.7 P1-1：nonce 围栏 + 过滤词；静默失败，绝不阻塞对话）────────
 AIDUMEI_HOOK_CORE="$CORE" AIDUMEI_HOOK_RECALL="$RECALL" AIDUMEI_HOOK_DROP="$_drop" python3 -c '

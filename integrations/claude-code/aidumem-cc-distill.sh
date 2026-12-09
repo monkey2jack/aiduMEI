@@ -151,5 +151,5 @@ printf '%s' "$HERMES_PAYLOAD" | \
   AIDUMEI_BANK_ID="${AIDUMEI_BANK_ID:-}" \
   AIDUMEM_URL="${AIDUMEM_URL:-http://127.0.0.1:8767}" \
   AIDUMEM_LOG_DIR="${AIDUMEM_LOG_DIR:-${HOME:+${HOME}/.aidumem/logs}}" \
-  bash "$DISTILL_SRC" >/dev/null 2>&1
+  AIDUMEI_HOST_SESSION_NORMALIZED=1 bash "$DISTILL_SRC" >/dev/null 2>&1
 exit 0

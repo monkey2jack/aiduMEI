@@ -27,6 +27,8 @@
 #   - 安静≠失声：跳过与失败往 stderr 写一行结构化诊断（宿主不显示，
 #     但人工排查时可见）
 set -uo pipefail
+umask 077
+export AIDUMEI_RECEIPT_SCRIPT="${BASH_SOURCE[0]}"
 # f0.7 P3：新前缀别名（connect_host 写 AIDUMEI_URL；AIDUMEM_URL 设了仍优先）
 if [ -z "${AIDUMEM_URL:-}" ] && [ -n "${AIDUMEI_URL:-}" ]; then export AIDUMEM_URL="$AIDUMEI_URL"; fi
 
@@ -158,11 +160,6 @@ except Exception as e:
 fi
 
 # ── 日志（前台/后台共用）：诊断不许随 >/dev/null 扔掉（安静≠失声），粗粒度轮转 ──
-_log_dir="${AIDUMEM_LOG_DIR:-${HOME:+${HOME}/.aidumem/logs}}"
-_log_dir="${_log_dir:-/tmp}"
-mkdir -p "$_log_dir" 2>/dev/null || _log_dir="/tmp"
-_log="${_log_dir}/aidumem-cc-ingest.log"
-
 # ── f0.8+：Stop 钩子立即返回 ─────────────────────────────────────────
 # CC 2.1.322 对本钩子报 hook_cancelled：旧版在前台解析整份 transcript（可达几十 MB）再后台发送，
 # 宿主等不及就取消（写入其实照常完成，只是日志难看）。现在读完 stdin 就把整件事交给脱离宿主
@@ -171,21 +168,35 @@ _log="${_log_dir}/aidumem-cc-ingest.log"
 if [ "${AIDUMEI_CC_HOOK_BG:-}" != "1" ]; then
     RAW_INPUT=$(cat)
     [ -n "$RAW_INPUT" ] || exit 0
-    if [ -f "$_log" ] && [ "$(wc -c <"$_log" 2>/dev/null || echo 0)" -gt 2097152 ]; then
-        mv -f "$_log" "${_log}.1" 2>/dev/null || :
-    fi
     if command -v setsid >/dev/null 2>&1; then
         AIDUMEI_CC_HOOK_BG=1 AIDUMEI_HOOK_INPUT="$RAW_INPUT" \
-            setsid bash "${BASH_SOURCE[0]}" </dev/null >>"$_log" 2>&1 &
+            setsid bash "${BASH_SOURCE[0]}" </dev/null >/dev/null 2>&1 &
     else
         AIDUMEI_CC_HOOK_BG=1 AIDUMEI_HOOK_INPUT="$RAW_INPUT" \
-            nohup bash "${BASH_SOURCE[0]}" </dev/null >>"$_log" 2>&1 &
+            nohup bash "${BASH_SOURCE[0]}" </dev/null >/dev/null 2>&1 &
     fi
     disown 2>/dev/null || true
     exit 0
 fi
 RAW_INPUT="${AIDUMEI_HOOK_INPUT:-}"
 unset AIDUMEI_HOOK_INPUT AIDUMEI_CC_HOOK_BG
+# Receipts never include transcript text, credentials or raw session IDs.
+_receipt() {
+    AIDUMEI_RECEIPT_INPUT="$RAW_INPUT" AIDUMEI_RECEIPT_RESULT="$1" \
+    AIDUMEI_RECEIPT_PREFIX="$SESSION_PREFIX" python3 -c '
+import datetime, hashlib, json, os, sys
+try:
+    sid = str(json.loads(os.environ.get("AIDUMEI_RECEIPT_INPUT", "{}")).get("session_id") or "")[:256]
+except (ValueError, TypeError, AttributeError):
+    sid = ""
+prefix = os.environ.get("AIDUMEI_RECEIPT_PREFIX", "cc-")
+sid = (sid if sid.startswith(prefix) else prefix + sid) if sid else ""
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["AIDUMEI_RECEIPT_SCRIPT"]).resolve().parents[1]))
+from hook_receipts import receipt as write_receipt, add_result
+write_receipt("ingest", "prepare", os.environ["AIDUMEI_RECEIPT_RESULT"], sid)
+'
+}
 
 # ── P0-1：会话目录不在写入白名单里 → 不写 ─────────────────────────────
 _cwd=$(AIDUMEI_HOOK_INPUT="$RAW_INPUT" python3 -c '
@@ -195,7 +206,7 @@ try:
 except Exception:
     pass' 2>/dev/null)
 if ! _dir_allowed "${_cwd:-$PWD}"; then
-    _diag "[aidumem-cc-ingest] skip reason=dir_not_allowed"
+    _receipt "skip_dir_not_allowed"
     exit 0
 fi
 
@@ -302,12 +313,12 @@ print(json.dumps({
     "messages": messages,
 }, ensure_ascii=False))
 ' 2>/dev/null)
-[ -z "$PARSED" ] && exit 0
+[ -z "$PARSED" ] && { _receipt "skip_no_usable_turn"; exit 0; }
 
 # ── 沉淀（已在后台；metadata 口径与萃取线圈定字段一致）──
 AIDUMEI_HOOK_PARSED="$PARSED" AIDUMEI_HOOK_TOKEN="$AIDUMEM_API_TOKEN" \
 AIDUMEI_HOOK_URL="$AIDUMEM_URL" python3 -c '
-import json, os, urllib.request
+import datetime, hashlib, json, os, sys, urllib.request
 p = json.loads(os.environ.get("AIDUMEI_HOOK_PARSED", "{}"))
 messages = p.get("messages") or []
 if not messages:
@@ -340,6 +351,15 @@ if tok:
 # connection error or 5xx (both attempts reuse one idempotency key); a 4xx is final.
 # One log line per add that still failed, never per attempt.
 import time, urllib.error
+sid = p.get("session_id", "")
+request_hash = hashlib.sha256(headers["Idempotency-Key"].encode()).hexdigest()
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["AIDUMEI_RECEIPT_SCRIPT"]).resolve().parents[1]))
+from hook_receipts import receipt as write_receipt, add_result
+def receipt(result, **fields):
+    write_receipt("ingest", "add", result, sid, request_hash=request_hash, **fields)
+
+receipt("started")
 try:
     tmo = float(os.environ.get("AIDUMEI_INGEST_TIMEOUT") or 15.0)
 except ValueError:
@@ -349,7 +369,13 @@ err = None
 for attempt in (1, 2):
     req = urllib.request.Request(url + "/add", data=body, headers=headers)
     try:
-        urllib.request.urlopen(req, timeout=tmo)
+        with urllib.request.urlopen(req, timeout=tmo) as response:
+            try:
+                value = json.loads(response.read())
+            except (ValueError, UnicodeError):
+                value = {}
+            result = add_result(response.status, value)
+            receipt(result, http_status=response.status, attempts=attempt)
         err = None
         break
     except urllib.error.HTTPError as exc:
@@ -362,6 +388,7 @@ for attempt in (1, 2):
         time.sleep(1.0)
 if err:
     import sys
+    receipt("add_failed", error_type=err, attempts=attempt)
     sys.stderr.write("[aidumem-cc-ingest] add_failed err=%s attempts=%d timeout=%.0fs\n" % (err, attempt, tmo))
 '
 exit 0

@@ -40,6 +40,8 @@
 #     才能被召回 —— 照反思那样落独立表等于没做。
 
 set -uo pipefail
+umask 077
+export AIDUMEI_RECEIPT_SCRIPT="${BASH_SOURCE[0]}"
 
 export AIDUMEM_URL="${AIDUMEM_URL:-http://127.0.0.1:8767}"
 export AIDUMEI_DISTILL_TIMEOUT="${AIDUMEI_DISTILL_TIMEOUT:-35}"
@@ -119,11 +121,20 @@ fi
 export AIDUMEI_BANK_ID="$_bid"
 export AIDUMEM_HOOK_QUIET="${AIDUMEM_HOOK_QUIET:-}"
 _diag() { [ -n "${AIDUMEM_HOOK_QUIET:-}" ] || printf '%s\n' "$*" >&2; }
+_receipt() {
+    AIDUMEI_RECEIPT_SESSION="$1" AIDUMEI_RECEIPT_RESULT="$2" python3 -c '
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["AIDUMEI_RECEIPT_SCRIPT"]).resolve().parents[0]))
+from hook_receipts import receipt as write_receipt, add_result
+write_receipt("distill", "trigger", os.environ["AIDUMEI_RECEIPT_RESULT"], os.environ["AIDUMEI_RECEIPT_SESSION"], run_id=os.environ["AIDUMEI_DISTILL_RUN_ID"])
+'
+}
 
 # ── 两步：提炼 → 落库 ────────────────────────────────────────────
 _distill_and_write() {
     _DISTILL_FORCE="$2" _DISTILL_SESSION="$1" python3 -c '
-import hashlib, json, os, sys, urllib.error, urllib.parse, urllib.request
+import datetime, hashlib, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 base = os.environ["AIDUMEM_URL"].rstrip("/")
 sid = os.environ["_DISTILL_SESSION"]
@@ -136,45 +147,49 @@ if tok:
     headers["Authorization"] = "Bearer " + tok
 
 
-def _diag(line):
-    if not os.environ.get("AIDUMEM_HOOK_QUIET"):
-        sys.stderr.write(line)
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["AIDUMEI_RECEIPT_SCRIPT"]).resolve().parents[0]))
+from hook_receipts import receipt as write_receipt, add_result
+def receipt(phase, result, **fields):
+    write_receipt("distill", phase, result, sid, foreground=bool(os.environ.get("AIDUMEI_DISTILL_FOREGROUND")), run_id=os.environ["AIDUMEI_DISTILL_RUN_ID"], **fields)
 
 
+last_http_status = None
 def _post(path, payload=None, query=""):
+    global last_http_status
     url = base + path + query
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload else b"{}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=tmo) as resp:
+        last_http_status = resp.status
         return json.loads(resp.read().decode("utf-8"))
 
 
 # ① 提炼（只读，可安全重跑）
+receipt("distill", "started")
 try:
     _q = {"session_id": sid, "user_id": uid, "bank_id": bid}
     if os.environ.get("_DISTILL_FORCE") == "--force":
         _q["force"] = "true"
     out = _post("/session/distill", query="?" + urllib.parse.urlencode(_q))
 except urllib.error.HTTPError as e:
-    if e.code in (401, 403):
-        _diag("[aidumem-distill] auth_failed status=%d token=%s（这一程没有精华）\n"
-              % (e.code, "present" if tok else "MISSING"))
-    else:
-        _diag("[aidumem-distill] http_error status=%d（这一程没有精华）\n" % e.code)
+    receipt("distill", "auth_failed" if e.code in (401, 403) else "http_error", http_status=e.code)
     sys.exit(0)
 except Exception as exc:
-    _diag("[aidumem-distill] unreachable err=%s（这一程没有精华）\n" % type(exc).__name__)
+    receipt("distill", "request_failed", error_type=type(exc).__name__)
     sys.exit(0)
 
-status = (out or {}).get("status")
+out = out if isinstance(out, dict) else {}
+status = out.get("status")
 if status == "skipped":
-    # 短会话没什么可提炼的 —— 正常，但说出来，别让「这次怎么没精华」查不出。
-    _diag("[aidumem-distill] skipped: %s (source=%s min=%s)\n"
-          % (out.get("reason"), out.get("source_count"), out.get("min_required")))
+    reason = out.get("reason")
+    reason = reason if reason in ("too_short", "throttled", "no_sources", "disabled", "empty", "unchanged", "empty_after_fallback") else "other"
+    receipt("distill", "skipped", reason=reason)
     sys.exit(0)
-if status != "ok" or not (out or {}).get("summary"):
-    _diag("[aidumem-distill] 提炼未产出: %s\n" % json.dumps(out, ensure_ascii=False)[:200])
+if status != "ok" or not out.get("summary"):
+    receipt("distill", "no_summary")
     sys.exit(0)
+receipt("distill", "summary_ready")
 
 # ② 落库（走 /add 完整管线：精华必须进向量库才召回得到）
 # 这个 shell 钩子每次结束都会启动新进程，进程内 UUID 无法保护重放。
@@ -200,31 +215,14 @@ try:
                    "metadata": {**(out.get("metadata") or {}),
                                 "session_id": "distill:" + sid}})
 except urllib.error.HTTPError as exc:
-    if exc.code == 409:
-        _diag("[aidumem-distill] write_pending_or_conflict status=409 "
-              "（同一代精华已有在途或不同措辞的写入；没有重复写）\n")
-    else:
-        _diag("[aidumem-distill] 提炼成功但落库失败 status=%d\n" % exc.code)
+    receipt("add", "pending_or_conflict" if exc.code == 409 else "write_failed", http_status=exc.code)
     sys.exit(0)
 except Exception as exc:
-    _diag("[aidumem-distill] 提炼成功但落库失败 err=%s —— 这一程的精华丢了\n"
-          % type(exc).__name__)
+    receipt("add", "write_failed", error_type=type(exc).__name__)
     sys.exit(0)
 
-write_status = (stored or {}).get("status")
-if write_status == "accepted" or (stored or {}).get("durable") is False:
-    _diag("[aidumem-distill] queued job=%s（异步接收，尚未确认精华落库）\n"
-          % (stored.get("job_id") or "unknown"))
-    sys.exit(0)
-if write_status != "ok":
-    _diag("[aidumem-distill] write_unconfirmed status=%s（精华未获落库确认）\n"
-          % write_status)
-    sys.exit(0)
+receipt("add", add_result(last_http_status, stored))
 
-if not os.environ.get("AIDUMEM_HOOK_QUIET"):
-    sys.stderr.write("[aidumem-distill] ok mode=%s source=%d emotion=%d\n"
-                     % (out.get("mode"), out.get("source_count", 0),
-                        out.get("emotion_hits", 0)))
 '
 }
 
@@ -250,9 +248,9 @@ try:
         out = json.loads(resp.read().decode("utf-8"))
 except urllib.error.HTTPError as e:
     if e.code in (401, 403):
-        sys.stderr.write("[aidumem-distill] selftest FAILED auth_failed status=%d user_id=%s\n"
+        sys.stderr.write("[aidumem-distill] selftest FAILED auth_failed status=%d\n"
                          "  → 门禁已开启但钩子没拿到有效 token；每次会话结束都会静默无精华。\n"
-                         % (e.code, uid))
+                         % e.code)
         sys.exit(3)
     if e.code == 404:
         sys.stderr.write("[aidumem-distill] selftest FAILED 服务端没有 /session/distill\n"
@@ -261,19 +259,23 @@ except urllib.error.HTTPError as e:
     sys.stderr.write("[aidumem-distill] selftest FAILED http_error status=%d\n" % e.code)
     sys.exit(5)
 except Exception as exc:
-    sys.stderr.write("[aidumem-distill] selftest FAILED unreachable url=%s err=%s\n" % (base, exc))
+    sys.stderr.write("[aidumem-distill] selftest FAILED unreachable err=%s\n" % type(exc).__name__)
     sys.exit(4)
 # 不存在的会话应当被判 skipped（source 不足），而不是 error —— 那说明
 # 端点活着且判据在工作。
-if (out or {}).get("status") not in ("skipped", "ok"):
-    sys.stderr.write("[aidumem-distill] selftest FAILED 返回结构异常: %s\n"
-                     % json.dumps(out, ensure_ascii=False)[:200])
+if not isinstance(out, dict) or out.get("status") not in ("skipped", "ok"):
+    sys.stderr.write("[aidumem-distill] selftest FAILED unexpected_response\n")
     sys.exit(6)
-print("[aidumem-distill] selftest OK url=%s token=%s user_id=%s （端点在场且判据在工作）"
-      % (base, "present" if tok else "absent(门禁未开启)", uid))
+print("[aidumem-distill] selftest OK")
 '
     exit $?
 fi
+
+# A random invocation identifier links trigger and terminal receipts across the background fork.
+if [[ "${1:-}" != "--background-run" || ! "${AIDUMEI_DISTILL_RUN_ID:-}" =~ ^[a-f0-9]{32}$ ]]; then
+    AIDUMEI_DISTILL_RUN_ID=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex)')
+fi
+export AIDUMEI_DISTILL_RUN_ID
 
 # 后台作业入口：宿主钩子已经返回，这里独占地跑「提炼 → 落库」。
 # 同一会话同时只跑一个（flock 可用时）；重复的强制事件由服务端幂等键兜住。
@@ -291,14 +293,12 @@ if [ "${1:-}" = "--background-run" ]; then
     _lock="${_lock_root}/aidumem-distill-$(printf '%s' "$_bg_session" | cksum | cut -d" " -f1).lock"
     if command -v flock >/dev/null 2>&1; then
         if exec 9>"$_lock"; then
-            flock -n 9 || { _diag "[aidumem-distill] busy: 同一会话已有提炼在跑"; exit 0; }
+            flock -n 9 || { _receipt "$_bg_session" "busy"; exit 0; }
         else
-            _diag "[aidumem-distill] lock_unavailable: 不阻断本次提炼"
+            _receipt "$_bg_session" "lock_unavailable"
         fi
     fi
-    _distill_and_write "$_bg_session" "$_bg_force" 2>&1 | while IFS= read -r _line; do
-        printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$_line"
-    done
+    _distill_and_write "$_bg_session" "$_bg_force"
     exit 0
 fi
 
@@ -307,7 +307,7 @@ PAYLOAD=$(cat)
 # 事件与目标会话：on_session_reset 的 session_id 是**新**会话，被结束的是
 # extra.old_session_id；真实边界还要强制出新一代（服务端的每轮节流会让开）。
 HOOK_EVENT=$(printf '%s' "$PAYLOAD" | python3 -c '
-import json, sys
+import json, os, sys
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -315,7 +315,7 @@ except Exception:
 print(str(d.get("hook_event_name") or "on_session_end")[:64])
 ')
 TARGET=$(printf '%s' "$PAYLOAD" | python3 -c '
-import json, sys
+import json, os, sys
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -325,8 +325,9 @@ if str(d.get("hook_event_name") or "") == "on_session_reset" and ex.get("old_ses
     sid = ex.get("old_session_id")
 else:
     sid = d.get("session_id") or ex.get("session_id") or ""
-print(str(sid)[:256])
+print(str(sid) if os.environ.get("AIDUMEI_HOST_SESSION_NORMALIZED") == "1" else str(sid)[:256])
 ')
+_receipt "$TARGET" "received"
 FORCE=""
 case "$HOOK_EVENT" in
     on_session_finalize|on_session_reset) FORCE="--force" ;;
@@ -336,7 +337,7 @@ esac
 # 两条线口径必须一致：只挡写不挡提炼，会凭空长出「没有原文来源的精华」。
 _skip_platforms=",${AIDUMEI_SKIP_PLATFORMS-cron,subagent},"
 PLATFORM=$(printf '%s' "$PAYLOAD" | python3 -c '
-import json, sys
+import json, os, sys
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -345,13 +346,13 @@ ex = d.get("extra") or {}
 print(str(ex.get("platform") or d.get("platform") or "")[:64])
 ')
 if [ -n "$PLATFORM" ] && [ "${_skip_platforms#*,"${PLATFORM}",}" != "$_skip_platforms" ]; then
-    _diag "[aidumem-distill] skipped: 会话平台是 $PLATFORM（定时/子代理），按默认策略不提炼"
+    _receipt "$TARGET" "skip_platform"
     echo '{}'
     exit 0
 fi
 
 if [ -z "$TARGET" ]; then
-    _diag "[aidumem-distill] skipped: payload 里没有 session_id，无从圈定这一程"
+    _receipt "" "skip_missing_session"
     echo '{}'
     exit 0
 fi
@@ -363,20 +364,12 @@ fi
 if [ -n "${AIDUMEI_DISTILL_FOREGROUND:-}" ]; then
     _distill_and_write "$TARGET" "$FORCE"
 else
-    _log_dir="${AIDUMEM_LOG_DIR:-${HOME:+${HOME}/.aidumem/logs}}"
-    _log_dir="${_log_dir:-/tmp}"
-    mkdir -p "$_log_dir" 2>/dev/null || _log_dir="/tmp"
-    _log="${_log_dir}/aidumem-distill.log"
-    # 粗粒度轮转：超过 2MB 挪成 .1（只留一份），日志不许无界增长。
-    if [ -f "$_log" ] && [ "$(wc -c <"$_log" 2>/dev/null || echo 0)" -gt 2097152 ]; then
-        mv -f "$_log" "${_log}.1" 2>/dev/null || :
-    fi
     # 三个标准流全部改向：后台子进程若还攥着宿主给的管道，宿主会一直等到
     # 它结束才算钩子返回——后台化就白做了。
     if command -v setsid >/dev/null 2>&1; then
-        setsid nohup bash "${BASH_SOURCE[0]:-$0}" --background-run "$TARGET" "$FORCE" </dev/null >>"$_log" 2>&1 &
+        setsid nohup bash "${BASH_SOURCE[0]:-$0}" --background-run "$TARGET" "$FORCE" </dev/null >/dev/null 2>&1 &
     else
-        nohup bash "${BASH_SOURCE[0]:-$0}" --background-run "$TARGET" "$FORCE" </dev/null >>"$_log" 2>&1 &
+        nohup bash "${BASH_SOURCE[0]:-$0}" --background-run "$TARGET" "$FORCE" </dev/null >/dev/null 2>&1 &
     fi
 fi
 

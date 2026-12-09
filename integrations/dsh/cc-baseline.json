@@ -17,7 +17,11 @@
     "scripts/connect_host.py": "b020ca1f02f95fe8f55c922cd6e6cb1f8a2c7e474fc48efd25eebd6799f59bbd"
   },
   "additive_sha256": {
-    "integrations/claude-code/aidumem-cc-inject.sh": "03c712d84245f010f82e03ee6ff70f704860db7d0cfbf7767acc7cc543243765",
-    "mcp_server.py": "d6cd7e392412d26c517336272711a38d37b6b41b7cc93f5dbfb456701f458235"
+    "integrations/claude-code/aidumem-cc-inject.sh": "fc789a3cee909539a2d8401831c69298859a65f70b914d476f980c41d8061153",
+    "integrations/claude-code/aidumem-cc-ingest.sh": "91e048da3519bf03382f6db5cb153fddedaa437adab190798648630411f4c09f",
+    "mcp_server.py": "d6cd7e392412d26c517336272711a38d37b6b41b7cc93f5dbfb456701f458235",
+    "integrations/claude-code/aidumem-cc-distill.sh": "7756c2805d9d14ebf66ccde00ce6be3ec0c0b015c308cc30e6dcf2384d10f443",
+    "integrations/aidumem-distill.sh": "b81ae57bda7ada5fe5f6d7a8227587ba02a4544353a8edf61c51a0e8574099c2",
+    "integrations/hook_receipts.py": "8b17f8fb44ead5a418162638fead3f8cac8454ff79753c7318035245decf46ca"
   }
 }

@@ -125,7 +125,8 @@ gate_step compile "$PY" -m compileall -q ducky api_server.py mcp_server.py mem0_
 echo "  ✅ 编译关：0 语法错误"
 
 # f0.6+++（WP1）：第五关——真实使用回归集 v3（零 token、本地、<60 秒、逐类不降）。
-gate_step goldenset "$PY" -m benchmarks.regression --baseline benchmarks/regression_v3_baseline.json \
+gate_step goldenset env AIDUMEI_MEMORY_KERNEL=mem0 "$PY" -m benchmarks.regression \
+  --baseline benchmarks/regression_v3_baseline.json \
   || fail "回归集关未过（v3 某类得分低于基线；私有日志已保留）"
 # f0.7 P2-1（外审 qwen F-3 / ds A-08）：生产内核是 native——门禁必须按 native 再跑一遍、对 native 基线。
 gate_step goldenset_native env AIDUMEI_MEMORY_KERNEL=native "$PY" -m benchmarks.regression \

@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,8 +61,19 @@ def _run(script, stub, timeout_env):
               "messages": [{"role": "user", "content": "synthetic turn"}]}
     env = dict(os.environ, AIDUMEI_HOOK_PARSED=json.dumps(parsed), AIDUMEI_HOOK_TOKEN="",
                AIDUMEI_HOOK_URL=stub.url, AIDUMEI_INGEST_TIMEOUT=timeout_env)
-    return subprocess.run([sys.executable, "-c", _add_snippet(script)], env=env,
-                          capture_output=True, text=True, timeout=30)
+    # The shell exports its source path before launching this Python worker.
+    with tempfile.TemporaryDirectory() as private_logs:
+        env.update(AIDUMEI_RECEIPT_SCRIPT=str(script), AIDUMEM_LOG_DIR=private_logs)
+        result = subprocess.run([sys.executable, "-c", _add_snippet(script)], env=env,
+                                capture_output=True, text=True, timeout=30)
+        if script.parent.name == "claude-code":
+            path = Path(private_logs) / "aidumem-cc-ingest.log"
+            receipts = [json.loads(line) for line in path.read_text().splitlines()]
+            assert [row["result"] for row in receipts] == [
+                "started", "add_failed" if "HTTP400" in result.stderr else "pending",
+            ]
+            assert receipts[0]["request_hash"] == receipts[1]["request_hash"]
+        return result
 
 
 @pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.parent.name)

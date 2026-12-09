@@ -32,9 +32,15 @@ def test_p2_1_tampered_baseline_is_rejected():
     assert any("基线不自洽" in x for x in regressions({"per_category": base["per_category"]}, base))
 
 
-def test_p2_1_push_gate_runs_native_regression():
+def test_p2_1_push_gate_pairs_each_kernel_with_its_baseline():
     gate = (ROOT / "scripts" / "push_gate.sh").read_text(encoding="utf-8")
-    assert "AIDUMEI_MEMORY_KERNEL=native" in gate and "regression_v3_baseline_native.json" in gate
+    commands = " ".join(gate.replace("\\\n", " ").split())
+    for step, kernel, baseline in (
+        ("goldenset", "mem0", "regression_v3_baseline.json"),
+        ("goldenset_native", "native", "regression_v3_baseline_native.json"),
+    ):
+        command = f'gate_step {step} env AIDUMEI_MEMORY_KERNEL={kernel} "$PY" -m benchmarks.regression'
+        assert f"{command} --baseline benchmarks/{baseline}" in commands
 
 
 def test_p2_3_resync_rejects_naive_since(tmp_path):

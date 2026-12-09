@@ -43,7 +43,7 @@ def test_repeated_end_and_lost_response_reuse_one_write_key(tmp_path, paraphrase
                 if body != committed[key]:
                     self.send_error(409, "idempotency payload conflict")
                     return
-                response = {"status": "ok", "idempotency_replayed": True}
+                response = {"status": "ok", "idempotency_replayed": True, "action": "direct"}
             payload = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -83,9 +83,9 @@ def test_repeated_end_and_lost_response_reuse_one_write_key(tmp_path, paraphrase
     assert keys[0] and keys[0] == keys[1]
     assert len(committed) == 1
     if paraphrased:
-        assert "write_pending_or_conflict status=409" in runs[1].stderr
+        assert json.loads(runs[1].stderr.splitlines()[-1])["result"] == "pending_or_conflict"
     else:
-        assert "[aidumem-distill] ok " in runs[1].stderr
+        assert json.loads(runs[1].stderr.splitlines()[-1])["result"] == "confirmed"
 
 
 def test_async_acceptance_is_reported_as_queued_not_stored(tmp_path):
@@ -132,5 +132,5 @@ def test_async_acceptance_is_reported_as_queued_not_stored(tmp_path):
         srv.server_close()
 
     assert run.returncode == 0 and run.stdout.strip() == "{}"
-    assert "queued" in run.stderr
+    assert json.loads(run.stderr.splitlines()[-1])["result"] == "pending"
     assert "[aidumem-distill] ok " not in run.stderr
