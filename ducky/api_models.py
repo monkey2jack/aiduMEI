@@ -163,6 +163,31 @@ class SearchResponse(BaseModel):
     results: list = Field(default_factory=list)
 
 
+class FactAddRequest(BaseModel):
+    """#111 P0-2：POST /facts/add 的 JSON body 形态。
+
+    正文原先只走 query，而 h11 的请求行缓冲默认 16 KB——CJK percent-encode
+    后约 1,790 字就 400 断连，`Query(max_length=10_000)` 在传输层根本到不了。
+    body 形态让同样的预算真正可达；query 形态保留给存量调用方。
+
+    字段全部可空：query 形态与 ScopeRegistrar 在凭据绑定模式下补建模型
+    都需要一个无参可构造的契约；合并规则见路由（body 非空值优先）。
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(default="", max_length=SHORT_TEXT_MAX_CHARS)
+    fact_key: str = Field(default="", max_length=SHORT_TEXT_MAX_CHARS)
+    fact_value: str = Field(default="", max_length=QUERY_FIELD_MAX_CHARS)
+    source: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+    agent_id: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+    # #111 P1-6：外部宿主镜像按「引用外部」打认知出身，而不是 user_provided
+    # （检索乘数最高档）。仅调用方显式声明时生效。
+    via_federation: bool = False
+    user_id: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+    bank_id: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+    caller_user_id: str = Field(default="", max_length=ID_FIELD_MAX_CHARS)
+
+
 class DeleteRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 

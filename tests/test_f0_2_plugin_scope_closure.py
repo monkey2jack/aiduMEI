@@ -61,11 +61,17 @@ def test_memory_mirror_and_all_reads_keep_both_scope_axes(plugin, monkeypatch):
     p.handle_tool_call("aidumem_search", {"query": "prior decision"})
 
     by_path = {urlsplit(path).path: (path, body) for _, path, body in calls}
-    for endpoint in ("/session/start", "/api/core-memory/inject", "/facts/add"):
+    for endpoint in ("/session/start", "/api/core-memory/inject"):
         scope = _qs(by_path[endpoint][0])
         assert scope["user_id"] == "alice"
         assert scope["bank_id"] == "work"
-    assert by_path["/facts/add"][0].count("fact_key=hermes%2Fuser") == 1
+    # #111 P0-2：记忆镜像改走 JSON body，正文不再进 query；作用域两轴仍齐。
+    mirror_path, mirror_body = by_path["/facts/add"]
+    assert urlsplit(mirror_path).query == ""
+    assert mirror_body["fact_key"] == "hermes/user"
+    assert mirror_body["user_id"] == "alice"
+    assert mirror_body["bank_id"] == "work"
+    assert mirror_body["caller_user_id"] == "alice"
     search_bodies = [body for _, path, body in calls if path == "/search"]
     assert len(search_bodies) == 2
     assert all(body["user_id"] == "alice" and body["bank_id"] == "work" for body in search_bodies)

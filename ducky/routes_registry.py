@@ -52,6 +52,8 @@ UI_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/recent"), ("GET", "/scene"), ("GET", "/stats"), ("GET", "/usage"),
     ("GET", "/tombstones"), ("POST", "/tombstone/restore"),
     ("POST", "/search"), ("POST", "/search_trace"), ("POST", "/update"), ("POST", "/delete"),
+    # #111 P2-10：与扁平路由同一 handler；缺这一条时控制台 POST /api/facts/add 恒 404。
+    ("POST", "/facts/add"),
     ("POST", "/reload"),
     ("POST", "/forget"), ("GET", "/forget/rules"), ("POST", "/forget/rules/delete"),
     ("GET", "/write-policy/verdicts"),

@@ -869,20 +869,26 @@ class AiduMemProvider(MemoryProvider):
             return
         category = "user_profile" if target == "user" else "agent_memory"
 
+        # #111 P1-7：source 必须稳定。此前拼 metadata.source 后缀，同一
+        # (category, fact_key) 会因 source 漂移分裂成多行，绕开键级覆盖承诺；
+        # 正文改走 JSON body，不再把记忆内容塞进 URL（h11 请求行 16 KB 上限）。
         source = "hermes_memory_tool"
-        if isinstance(metadata, dict) and metadata.get("source"):
-            source = f"hermes_memory_tool/{str(metadata['source'])[:40]}"
-
-        qs = (
-            f"/facts/add?category={quote(category, safe='')}"
-            f"&fact_key={quote(f'hermes/{target}', safe='')}"
-            f"&fact_value={quote(content[:4000], safe='')}"
-            f"&source={quote(source, safe='')}"
-            f"&{self._scope_query()}"
-        )
+        body = {
+            "category": category,
+            "fact_key": f"hermes/{target}",
+            "fact_value": content[:4000],
+            "source": source,
+            "user_id": self._client.user_id,
+            "bank_id": self._client.bank_id,
+            "caller_user_id": self._client.user_id,
+            # 宿主内置记忆是 aiduMEI 之外的第二层，按「引用外部」标出身，
+            # 而不是检索乘数最高的 user_provided。
+            "via_federation": True,
+        }
 
         def _mirror():
-            self._client.try_request("POST", qs, timeout=_WRITE_TIMEOUT)
+            self._client.try_request("POST", "/facts/add", body=body,
+                                     timeout=_WRITE_TIMEOUT)
 
         self._spawn(_mirror, "aidumem-memwrite")
 

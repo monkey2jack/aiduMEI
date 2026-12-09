@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import HTTPException, Query
+from fastapi import Body, HTTPException, Query
 
 from ducky.api_models import (
     ID_FIELD_MAX_CHARS,
     QUERY_FIELD_MAX_CHARS,
     SHORT_TEXT_MAX_CHARS,
+    FactAddRequest,
 )
 from ducky.utils import (
     DEFAULT_USER_ID,
@@ -39,6 +40,50 @@ from ducky.hot.legacy_helpers import (
 
 
 logger = logging.getLogger("aiduMEM.legacy.routes")
+
+
+def _fact_add_fields(req, *, category, fact_key, fact_value, source, agent_id,
+                     via_federation, user_id, bank_id, caller_user_id):
+    """#111 P0-2：JSON body 的非空字段优先，query 保留给存量调用方。"""
+    def pick(body_value, query_value):
+        return (body_value or query_value or "").strip()
+
+    return (
+        pick(req.category, category), pick(req.fact_key, fact_key),
+        pick(req.fact_value, fact_value), pick(req.source, source),
+        pick(req.agent_id, agent_id), pick(req.user_id, user_id),
+        pick(req.bank_id, bank_id), pick(req.caller_user_id, caller_user_id),
+        bool(req.via_federation or via_federation),
+    )
+
+
+def _gate_fact_value(value, scope):
+    """#111 P1-6：正文过与 /add 同一道门。
+
+    返回 (clean_value, early_response)：early_response 非空表示策略已处理
+    （已进墓碑并按「过滤」应答），调用方不再写事实层。
+    """
+    from ducky.write_policy import gate_derived_write
+
+    safe_value, receipts = gate_derived_write(
+        value, None, user_id=scope.user_id, bank_id=scope.bank_id, role="user")
+    if safe_value is not None:
+        return safe_value, None
+    receipt = receipts[0] if receipts else {}
+    principle = receipt.get("principle")
+    if principle == "INJECTION":
+        raise HTTPException(
+            status_code=400,
+            detail=f"fact_value rejected: {receipt.get('reason', 'rejected')}")
+    if principle == "P7":
+        raise HTTPException(
+            status_code=422,
+            detail={"status": "rejected", "reason": receipt.get("reason"),
+                    "message": "Not stored: aiduMEI keeps what a document or "
+                               "message says, never a raw copy or a credential."})
+    # P1/P8/THINKING：已进墓碑（可按 TTL 恢复），事实层不再写入。
+    return None, {"status": "ok", "action": "filtered", "fact_id": None,
+                  "message": "fact_value filtered by write policy"}
 
 
 def register_legacy_routes(app):
@@ -89,11 +134,13 @@ def register_legacy_routes(app):
 
 
     @app.post("/facts/add")
-    def add_fact(category: str = Query(default="general", max_length=SHORT_TEXT_MAX_CHARS),
+    def add_fact(req: FactAddRequest | None = Body(default=None),
+                 category: str = Query(default="general", max_length=SHORT_TEXT_MAX_CHARS),
                  fact_key: str = Query(default="", max_length=SHORT_TEXT_MAX_CHARS),
                  fact_value: str = Query(default="", max_length=QUERY_FIELD_MAX_CHARS),
                  source: str = Query(default=DEFAULT_USER_ID, max_length=ID_FIELD_MAX_CHARS),
                  agent_id: str = Query(default="", max_length=ID_FIELD_MAX_CHARS),
+                 via_federation: bool = Query(default=False),
                  user_id: str = Query(default=DEFAULT_USER_ID, max_length=ID_FIELD_MAX_CHARS),
                  bank_id: str = Query(default=DEFAULT_BANK_ID, max_length=ID_FIELD_MAX_CHARS),
                  caller_user_id: str = Query(default="", max_length=ID_FIELD_MAX_CHARS)):
@@ -109,50 +156,111 @@ def register_legacy_routes(app):
         写入复用 ``federation.writer.write_fact``（dedup=False），谱系
         （content_hash / version）、事件账本与 ``govern_fact_write`` 与
         /add 管线同一条。
+
+        #111 P0-2：正文同时接受 JSON body。query 形态在 h11 的 16 KB 请求行
+        缓冲处就断了，`Query(max_length=10_000)` 的预算实际不可达；body 非空
+        字段优先，query 保留给存量调用方。
         """
+        (category, fact_key, fact_value, source, agent_id, user_id, bank_id,
+         caller_user_id, via_federation) = _fact_add_fields(
+            req or FactAddRequest(), category=category, fact_key=fact_key,
+            fact_value=fact_value, source=source, agent_id=agent_id,
+            via_federation=via_federation, user_id=user_id, bank_id=bank_id,
+            caller_user_id=caller_user_id)
+
+        # #111 P2-8：先鉴权、后校验作用域。反过来的话，未授权调用者能拿
+        # make_scope 的 400 回显当域名字符集/长度的枚举 oracle。
         from ducky.scope_auth import require_scope_access
+        require_scope_access(user_id, caller_user_id, bank_id=bank_id, action="write")
         try:
             scope = make_scope(user_id, bank_id)
         except BankScopeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        require_scope_access(scope.user_id, caller_user_id,
-                             bank_id=scope.bank_id, action="write")
 
-        fact_key = (fact_key or "").strip()
-        fact_value = (fact_value or "").strip()
+        # #111 P1-3：与 /add 同一套限流。这是写路径上唯一无速率护栏的入口，
+        # 而插件每次 on_memory_write 都会打它。
+        from ducky.rate_guard import add_global_rate_limit, add_rate_limit, check_rate
+        # 与 /add 同一个桶：两个写入口交替打不能拿到双倍额度。
+        retry = check_rate("add", scope.user_id, limit=add_rate_limit(),
+                           global_limit=add_global_rate_limit())
+        if retry is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=f"写入频率超限（租户 {scope.user_id}）：{retry}s 后重试；"
+                       f"上限可经 AIDUMEI_RATE_ADD_PER_MIN / "
+                       f"AIDUMEI_RATE_ADD_GLOBAL_PER_MIN 调整（0=关闭）",
+                headers={"Retry-After": str(retry)},
+            )
+
         if not fact_key or not fact_value:
             raise HTTPException(status_code=400,
                                 detail="fact_key 和 fact_value 不能为空")
+
         # 调用方错误（注入/超长）回 4xx；落库故障回 5xx，不把 SQL 细节
         # 交给调用方——否则插件的重试分类会把服务端故障当成永久拒收。
+        # #111 P1-7：清洗值必须回写。原先丢弃 `_clean` 后继续用原串，
+        # source 带着控制字符派生 agent_id，agent 列与心跳都落了脏值。
         from ducky.security.injection_guard import validate_and_sanitize_memory_content
+        cleaned_fields = {}
         for field_name, value in (("category", category), ("fact_key", fact_key),
-                                  ("fact_value", fact_value), ("source", source),
-                                  ("agent_id", agent_id)):
-            if value:
-                safe, _clean, rejection = validate_and_sanitize_memory_content(value)
-                if not safe:
-                    raise HTTPException(status_code=400,
-                                        detail=f"{field_name} rejected: {rejection}")
+                                  ("source", source), ("agent_id", agent_id)):
+            if not value:
+                cleaned_fields[field_name] = value
+                continue
+            safe, clean, rejection = validate_and_sanitize_memory_content(value)
+            if not safe:
+                raise HTTPException(status_code=400,
+                                    detail=f"{field_name} rejected: {rejection}")
+            cleaned_fields[field_name] = clean.strip()
+        category = cleaned_fields["category"] or "general"
+        fact_key = cleaned_fields["fact_key"]
+        source = cleaned_fields["source"]
+        agent_id = cleaned_fields["agent_id"]
+        if not fact_key:
+            raise HTTPException(status_code=400,
+                                detail="fact_key 和 fact_value 不能为空")
+
+        # #111 P1-6：正文过与 /add 同一道门——注入拦截、控制字符清洗、
+        # 边界记号中和、原则 7 整段拒收、P1/P8/THINKING 的墓碑拦截。
+        # 镜像正文同样是会进召回池的外部输入，不能比 /add 松。
+        fact_value, filtered = _gate_fact_value(fact_value, scope)
+        if filtered is not None:
+            return filtered
 
         from ducky.federation.schema import DEFAULT_AGENT
-        effective_agent = (agent_id or "").strip()
+        effective_agent = agent_id
         if not effective_agent:
-            src = (source or "").strip()
-            effective_agent = src if (src and src != DEFAULT_USER_ID) else DEFAULT_AGENT
+            effective_agent = source if (source and source != DEFAULT_USER_ID) else DEFAULT_AGENT
 
+        # #111 P1-4：删除在途闸。与 /add 共用 execution_guard：删除任务
+        # 在途/待修复时作用域写入口短路 409，而不是假装写成功。
+        # #111 P1-5：域注册也在闸内——删除窗口里连域台账都不该长出新行。
+        from ducky.bank_contract import ensure_bank_registered
         from ducky.federation.writer import write_fact
-        result = write_fact(
-            category, fact_key, fact_value,
-            source=source, agent_id=effective_agent,
-            user_id=scope.user_id, bank_id=scope.bank_id,
-            dedup=False,
-        )
+        from ducky.hot.add import mutation_error_detail
+        from ducky.mutation_journal import MutationUncertain, execution_guard
+        try:
+            with execution_guard(scope.user_id, scope.bank_id):
+                ensure_bank_registered(scope)
+                result = write_fact(
+                    category, fact_key, fact_value,
+                    source=source, agent_id=effective_agent,
+                    user_id=scope.user_id, bank_id=scope.bank_id,
+                    dedup=False, via_federation=via_federation,
+                )
+        except MutationUncertain as exc:
+            raise HTTPException(409, mutation_error_detail(exc)) from exc
+
         if result.get("status") != "ok":
             logger.error("键级事实写入失败（%s/%s）: %s", category, fact_key,
                          result.get("detail"))
             raise HTTPException(status_code=500, detail="fact write failed")
-        return result
+        # #111 P2-9：白名单响应。原先整包回吐内部字典，governance 里含
+        # governance_failed.reason 的 SQL/表名，与本路由「不把细节交给
+        # 调用方」的注释自相矛盾。
+        return {"status": "ok", "action": result.get("action"),
+                "fact_id": result.get("fact_id"),
+                "message": result.get("message", "")}
 
 
     @app.get("/facts/categories")

@@ -74,8 +74,9 @@ def _upsert_fact_row(conn, *, category, fact_key, fact_value, source, agent_id,
                summary=excluded.summary,
                overview=excluded.overview,
                memory_tier=excluded.memory_tier,
-               recorded_at=excluded.recorded_at,
-               decay_at=excluded.decay_at,
+               -- #111 P3-11：同键覆盖不刷新衰减时钟。原先每次镜像重写都续命
+               -- 并顶高 recency 排序，绕过了 /add 更新分支「不重置衰减」的纪律。
+               -- 首次插入的 recorded_at/decay_at 保持不变，只推进 updated_at。
                source=excluded.source,
                content_hash=excluded.content_hash,
                version=facts.version + 1,
@@ -256,6 +257,20 @@ def _insert_fact_branch(conn, *, category, fact_key, fact_value, source, agent_i
         via_federation=via_federation,
     )
     upsert_action = "CREATE" if row_ver <= 1 else "UPDATE"
+
+    # #111 P0-1：治理驳回会归档该行（archived=1），而这里曾是唯一写回同键
+    # 的路径。不复位的话，一次驳回让该键永久对召回隐身：写入回 200/update，
+    # 召回侧 28 处 archived=0 过滤永远看不到它。本次写入随后仍会过治理，
+    # 若再次被驳回，同一事务里会重新归档——复位不等于豁免本次治理。
+    # 旧库可能没有 archived 列（schema 迁移前的夹具），如实跳过。
+    from ducky.bank_contract import table_columns
+    _fact_cols = table_columns(conn, "facts")
+    if "archived" in _fact_cols and row_ver > 1:
+        if "archived_at" in _fact_cols:
+            conn.execute(
+                "UPDATE facts SET archived=0, archived_at=NULL WHERE id=?", (fact_id,))
+        else:
+            conn.execute("UPDATE facts SET archived=0 WHERE id=?", (fact_id,))
 
     # 🧬 memory_lineage 链式账本记录
     try:

@@ -14,6 +14,8 @@ from typing import get_args
 
 from fastapi import HTTPException
 
+from ducky.bank_contract import BankScopeError
+
 
 def scoped_model_type(annotation):
     """Recognize a scoped model, including Optional/Union body contracts."""
@@ -78,8 +80,19 @@ class ScopeRegistrar:
                     # /facts/inject-context has a historical untyped JSON body.
                     if path == "/facts/inject-context":
                         model_key, model = "req", call["req"]
-                    data = model if isinstance(model, dict) else (
-                        model.model_dump() if model is not None else call)
+                    if isinstance(model, dict):
+                        data = dict(model)
+                    elif model is not None:
+                        data = model.model_dump()
+                    else:
+                        data = dict(call)
+                    # #111（绑定模式回归）：body 模型与 query 形态并存的路由，
+                    # 空字段必须回退到端点实参。否则 query 调用方声明的域被
+                    # 空模型归一成 default —— 鉴权按 default 做、落库也跟着
+                    # 走错域（/facts/add 的存量调用方正是这种形态）。
+                    for key in ("user_id", "bank_id", "owner", "caller_user_id"):
+                        if not data.get(key) and call.get(key):
+                            data[key] = call[key]
                     caller = resolve_bound_caller(data.get("caller_user_id", "") or call.get(caller_key, ""),
                                                   f"route:{method}:{path}")
                     normalized = authorize_route_resource(policy, data, caller)
@@ -141,7 +154,12 @@ def _check_agent_key(policy, models, call, method, path):
     elif model is not None and hasattr(model, "model_dump"):
         data = {**call, **model.model_dump()}
     else:
-        data = call
+        data = dict(call)
+    # 同 authorize_route_resource：空模型字段回退到端点实参，别让 query 声明的
+    # 作用域被空 body 模型盖成 default。
+    for key in ("user_id", "bank_id", "owner", "caller_user_id"):
+        if not data.get(key) and call.get(key):
+            data[key] = call[key]
     agent_keys.check_route(policy.resource, policy.action, data, method, path)
 
 
@@ -161,7 +179,12 @@ def authorize_route_resource(policy, data, caller):
         return {}
     if policy.resource == "default_owner":
         target = DEFAULT_USER_ID
-    scope = make_scope(target, bank)
+    try:
+        scope = make_scope(target, bank)
+    except BankScopeError as exc:
+        # #111 P3-12：包装层此前让 BankScopeError 原样逃成 500。非法作用域
+        # 是调用方错误，回 400；500 会让重试分类把它当服务端故障。
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     require_scope_access(scope.user_id, caller,
                          bank_id="*" if policy.resource == "owner" else scope.bank_id,
                          action=policy.action)

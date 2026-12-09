@@ -38,6 +38,9 @@ UNCAPPED_TEXT_FIELDS: Dict[str, Dict[str, str]] = {
 # 有 JSON body 模型的路由：path → 模型名。
 WRITE_ROUTE_MODELS: Dict[str, str] = {
     "/add": "AddRequest",
+    # #111 P0-2：正文改走 JSON body（query 形态保留兼容），预算由模型字段
+    # max_length 约束，台账从标量名单移到这里，让守卫真正扫到。
+    "/facts/add": "FactAddRequest",
     "/delete": "DeleteRequest",
     "/evolve/feedback": "FeedbackRequest",
     "/forget": "ForgetRequest",              # f0.7+ 原则 8
@@ -52,11 +55,6 @@ WRITE_ROUTE_MODELS: Dict[str, str] = {
 
 # 无 JSON body 模型的写路由（标量/query/form 参数，受 URL 长度天然约束）。
 WRITE_ROUTES_SCALAR = {
-    # #102 键级 upsert：query 标量入参（兼容旧故障镜像调用方），自由文本
-    # 字段由 Query(max_length=…) 按 query 口径限长（fact_value ≤ 10,000，
-    # 与 /search 的 query 同一预算），见 ducky/hot/legacy_routes.py；
-    # 本台账扫的是 Pydantic 正文字段，query 参数由该处 Query 约束兜底。
-    "/facts/add",
     # v21.2.0 会话精华：纯提炼端点，入参只有三个标量 id，无自由文本载荷
     "/session/distill",
     "/config/_speed",
@@ -76,8 +74,12 @@ def _body_model(endpoint: Any) -> type[BaseModel] | None:
     except Exception:
         return None
     for ann in hints.values():
-        if inspect.isclass(ann) and issubclass(ann, BaseModel):
-            return ann
+        # #111 P3-12：可选 body（``Model | None = Body(...)``）的模型藏在
+        # Union 分支里；只认顶层类会让该路由被当成「无 body 模型」而整体
+        # 跳过字段检查——这正是 query 预算无人守的那条路。
+        for kind in (ann, *typing.get_args(ann)):
+            if inspect.isclass(kind) and issubclass(kind, BaseModel):
+                return kind
     return None
 
 

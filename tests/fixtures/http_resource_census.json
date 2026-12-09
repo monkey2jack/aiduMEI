@@ -253,6 +253,13 @@
  },
  {
   "app": "alias",
+  "method": "POST",
+  "path": "/facts/add",
+  "source": "ducky/hot/legacy_routes.py",
+  "resource": "memory-or-instance-state"
+ },
+ {
+  "app": "alias",
   "method": "GET",
   "path": "/scene",
   "source": "ducky/hot/legacy_routes.py",
