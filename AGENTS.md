@@ -2,6 +2,12 @@
 
 aiduMEI is a self-hosted long-term memory and wisdom engine for AI agents. It stores extracted facts, raw records, core memory, and recall traces behind a local HTTP API. It works with your host's native memory as the durable long-term layer; the host remains responsible for short-term conversation state.
 
+## Release & Versioning Iron Rule (MUST FOLLOW)
+
+1. **GitHub Release title (`--title` / `name`) MUST equal the pure tag version ONLY** (e.g. `f0.10`). **NEVER** append subtitles, dashes, feature summaries, `+`, or any trailing text to the Release title — downstream public showcase portals display the Release title verbatim.
+2. **Version format (`docs/VERSIONING.md`)**: ONLY `f<major>.<minor>` (two numeric segments, e.g. `f0.10`, `f0.11`, then `f1.0`). **NEVER** create `+` suffixes (`f0.9+`), three-segment tags (`f0.9.1`), or `v`-prefixed tags, and **NEVER** rename, delete, or move an already-published Git tag.
+3. Put release highlights in the Release **body** (`--notes` / `--notes-file`), **NEVER** in the Release **title**. After publishing, immediately read back the Release metadata via `gh api` / `gh release view` to verify `name == tag_name`.
+
 ## Choose your engine mode
 
 | Need | Mode | Requires | Effect |
